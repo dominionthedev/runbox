@@ -4,6 +4,7 @@
 //! Uses `dscl` directly, not `sysadminctl` — need a hidden, no-login
 //! service account, not an interactive one under /Users.
 
+use crate::privileged::run_sudo;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::Command;
@@ -306,16 +307,16 @@ esac
     };
 
     let path = home.join(rc_filename);
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("non-UTF8 rc path"))?;
-
-    run_sudo(&[
-        "sh",
-        "-c",
-        &format!("cat > {path_str} << 'RCEOF'\n{content}RCEOF"),
-    ])?;
-    run_sudo(&["chown", &format!("{uid}:{gid}"), path_str])?;
+    let (uid, gid) = (uid.to_string(), gid.to_string());
+    crate::privileged::write_file(
+        &path,
+        &content,
+        &crate::privileged::Owner {
+            user: &uid,
+            group: &gid,
+            mode: "0644",
+        },
+    )?;
     Ok(())
 }
 
@@ -373,12 +374,4 @@ fn read_registry() -> anyhow::Result<Vec<String>> {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect())
-}
-
-fn run_sudo(args: &[&str]) -> anyhow::Result<()> {
-    let status = Command::new("sudo").args(args).status()?;
-    if !status.success() {
-        anyhow::bail!("command failed: sudo {}", args.join(" "));
-    }
-    Ok(())
 }
