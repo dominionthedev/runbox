@@ -34,7 +34,7 @@ make install-helper
 | `runbox exec [cmd...]`                              | Run a command in the box. No args falls back to `[run].cmd`. Interactive boxes only — headless boxes reject this, see below.                              |
 | `runbox shell`                                      | Enter an interactive shell (`[box].shell`) in the box. Interactive boxes only.                                                                            |
 | `runbox setup`                                      | Run `[setup]` (provisioning files + commands/script) against the box account. **Not yet implemented** — parses, then fails.                               |
-| `runbox destroy`                                    | Revoke ACL, delete the box account, unload the PF anchor. Stops any running headless service first.                                                       |
+| `runbox destroy`                                    | Tear down what `build` made: stop the headless service, kill the box's processes, revoke ACLs, hand box-created files back to you, unload the PF anchor, delete the account. |
 | `runbox start`                                      | Headless boxes only — register and load a launchd service running `[run].cmd`.                                                                            |
 | `runbox stop`                                       | Stop a running headless box's launchd service.                                                                                                            |
 | `runbox status`                                     | Show whether a headless box's service is currently running.                                                                                               |
@@ -269,7 +269,13 @@ global-then-box, `on_exit` runs box-then-global.
   `user` keyword.
 - **Project bridge** — the project directory stays on host; the box
   account gets an ACL grant on it (`GrantMode::ReadOnly`/`ReadWrite`), not
-  a copy.
+  a copy. Applied file-by-file without following symlinks, so a link in
+  the project never extends the grant to its target. Files the box
+  creates are owned by the box account until `destroy` hands them back.
+- **One box name, one project** — the account name is derived from the
+  box name, and the project it was built for is recorded on the account.
+  `build`, `exec`/`shell` and `destroy` refuse a same-named box built for
+  a different project.
 - **`runbox-helper`** — the only privileged component. Validates the
   target account, drops privilege irreversibly, resolves `TMPDIR`,
   applies the Seatbelt profile, sets `--env` pairs, execs. `libc`

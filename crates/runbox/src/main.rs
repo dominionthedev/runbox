@@ -139,7 +139,31 @@ fn require_built(
     if runbox_core::lock::BoxLock::load(project_dir)?.is_none() {
         anyhow::bail!("box.lock missing for {box_name} — run `runbox build` first");
     }
+    // The account is derived from the box name alone; a same-named box
+    // built for another project must not be entered from this one — it
+    // has ACL grants on THAT project, and none on this.
+    if let runbox_core::identity::Ownership::Other(owner) =
+        runbox_core::identity::ownership(account_name, project_dir)?
+    {
+        anyhow::bail!(
+            "box {box_name} ({account_name}) was built for {}, not this project — \
+             rename this box in box.toml, or destroy the other one first",
+            owner.display()
+        );
+    }
     Ok(())
+}
+
+/// Who to hand box-created files back to on destroy: the invoking user,
+/// or SUDO_UID/SUDO_GID if runbox itself was run under sudo.
+fn host_ids() -> Option<(u32, u32)> {
+    let uid = unsafe { libc::getuid() };
+    if uid != 0 {
+        return Some((uid, unsafe { libc::getgid() }));
+    }
+    let su = env::var("SUDO_UID").ok()?.parse().ok()?;
+    let sg = env::var("SUDO_GID").ok()?.parse().ok()?;
+    (su != 0).then_some((su, sg))
 }
 
 /// Resolves the CLI's own trailing args or falls back to [run].cmd,
@@ -249,9 +273,13 @@ fn run_in_box(
         }
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| anyhow::anyhow!("waiting on runbox-helper: {e}"))?;
+    let status = if is_tty {
+        wait_with_job_control(child_pid)?
+    } else {
+        child
+            .wait()
+            .map_err(|e| anyhow::anyhow!("waiting on runbox-helper: {e}"))?
+    };
 
     if is_tty {
         // Reclaim foreground control before exiting, so the shell that
@@ -263,6 +291,48 @@ fn run_in_box(
     }
 
     Ok(status)
+}
+
+/// Waits for the box's process group leader while relaying job control.
+///
+/// The box runs in its own process group (so it, not runbox, owns the
+/// terminal), which means the invoking shell never sees it: Ctrl-Z
+/// stopped the box, `child.wait()` kept blocking (it doesn't report
+/// stops), and the terminal hung with nothing in the foreground. Now a
+/// stop is mirrored: runbox takes the terminal back and stops ITSELF, so
+/// the shell sees a stopped job. On `fg` the shell continues runbox,
+/// which hands the terminal back and continues the box. On `bg` runbox
+/// isn't the foreground group, so it continues the box without the
+/// terminal — reads from it stop the box again, same as any background
+/// job.
+fn wait_with_job_control(child_pid: libc::pid_t) -> anyhow::Result<std::process::ExitStatus> {
+    use std::os::unix::process::ExitStatusExt;
+    loop {
+        let mut raw: libc::c_int = 0;
+        let r = unsafe { libc::waitpid(child_pid, &mut raw, libc::WUNTRACED) };
+        if r == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            anyhow::bail!("waiting on runbox-helper: {err}");
+        }
+        if !libc::WIFSTOPPED(raw) {
+            return Ok(std::process::ExitStatus::from_raw(raw));
+        }
+        unsafe {
+            // SIGTTOU is ignored (see run_in_box), so this can't stop us.
+            libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
+            // SIGSTOP, not SIGTSTP: can't be caught or ignored, so this
+            // always actually suspends us until the shell's SIGCONT.
+            libc::kill(libc::getpid(), libc::SIGSTOP);
+            // Resumed. Foreground (`fg`) only if the terminal is ours.
+            if libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() {
+                libc::tcsetpgrp(libc::STDIN_FILENO, child_pid);
+            }
+            libc::kill(-child_pid, libc::SIGCONT);
+        }
+    }
 }
 
 /// Shell convention: the exit code if there is one, 128+signal if the
@@ -469,7 +539,11 @@ fn main() -> anyhow::Result<()> {
             let config = load_config()?;
             let box_name = &config.box_.name;
 
-            let account = runbox_core::identity::provision(box_name, &config.box_.shell)?;
+            let account = runbox_core::identity::provision(
+                box_name,
+                &config.box_.shell,
+                &env::current_dir()?,
+            )?;
             println!(
                 "provisioned {} (uid {}, gid {}, home {})",
                 account.account_name,
@@ -638,6 +712,28 @@ fn main() -> anyhow::Result<()> {
             runbox_core::config::validate_box_name(&box_name)
                 .map_err(|e| anyhow::anyhow!("box.lock {e}"))?;
 
+            let account_exists = runbox_core::identity::account_exists(&account_name)?;
+            if account_exists {
+                if let runbox_core::identity::Ownership::Other(owner) =
+                    runbox_core::identity::ownership(&account_name, &project_dir)?
+                {
+                    // A moved project is the one case to let through: the
+                    // recorded directory no longer holds this box at all.
+                    if owner.join("box.toml").exists() {
+                        anyhow::bail!(
+                            "{account_name} belongs to the box built for {} — refusing to \
+                             destroy it from here. Run `runbox destroy` in that project.",
+                            owner.display()
+                        );
+                    }
+                    eprintln!(
+                        "note: {account_name} was built for {}, which no longer has a \
+                         box.toml — treating this as a moved project",
+                        owner.display()
+                    );
+                }
+            }
+
             if !interactive {
                 let _ = runbox_core::launchd::bootout(&box_name);
                 let plist = runbox_core::launchd::plist_path(&box_name)?;
@@ -647,21 +743,57 @@ fn main() -> anyhow::Result<()> {
                 println!("stopped and removed launchd service");
             }
 
-            // ACL revoke must happen before deprovisioning the account —
-            // chmod -a matches an ACE by resolving the account name, and
-            // that resolution can fail once the account no longer exists.
-            runbox_core::acl::revoke(
-                &project_dir,
-                &account_name,
-                runbox_core::acl::GrantMode::ReadWrite,
-            )?;
-            for path in &granted.read {
-                revoke_if_present(path, &account_name, runbox_core::acl::GrantMode::ReadOnly)?;
+            if account_exists {
+                // Before anything else touches the tree: nothing running
+                // as the box can race the walks below, and nothing keeps
+                // running under a uid about to lose its account.
+                runbox_core::identity::kill_all_processes(&account_name)?;
+                println!("stopped all processes running as {account_name}");
+
+                // ACL revoke must happen before deprovisioning the account —
+                // chmod -a resolves the account name to its UUID.
+                runbox_core::acl::revoke(
+                    &project_dir,
+                    &account_name,
+                    runbox_core::acl::GrantMode::ReadWrite,
+                )?;
+                for path in &granted.read {
+                    revoke_if_present(path, &account_name, runbox_core::acl::GrantMode::ReadOnly)?;
+                }
+                for path in &granted.write {
+                    revoke_if_present(path, &account_name, runbox_core::acl::GrantMode::ReadWrite)?;
+                }
+                println!("revoked acl grants");
+
+                // Box-created files would otherwise outlive the account,
+                // owned by a bare uid a future box can be assigned. Read-
+                // only grants can't contain any, so only the writable
+                // paths are walked.
+                match host_ids() {
+                    Some((uid, gid)) => {
+                        let writable = std::iter::once(project_dir.clone()).chain(
+                            granted
+                                .write
+                                .iter()
+                                .map(std::path::PathBuf::from)
+                                .filter(|p| p.exists()),
+                        );
+                        for dir in writable {
+                            runbox_core::identity::reclaim_files(&account_name, &dir, uid, gid)?;
+                        }
+                        println!("returned box-created files to uid {uid}");
+                    }
+                    None => eprintln!(
+                        "warning: running as root without SUDO_UID — leaving files created by \
+                         {account_name} as they are"
+                    ),
+                }
+            } else {
+                eprintln!(
+                    "note: {account_name} no longer exists — skipping process, ACL and file \
+                     ownership cleanup"
+                );
             }
-            for path in &granted.write {
-                revoke_if_present(path, &account_name, runbox_core::acl::GrantMode::ReadWrite)?;
-            }
-            println!("revoked acl grants");
 
             runbox_core::pf::unload_anchor(&box_name)?;
             println!("unloaded pf anchor: runbox/{box_name}");
@@ -669,8 +801,10 @@ fn main() -> anyhow::Result<()> {
             runbox_core::seatbelt::remove_profile(&box_name)?;
             println!("removed seatbelt profile");
 
-            runbox_core::identity::deprovision(&account_name)?;
-            println!("deprovisioned {account_name}");
+            if account_exists {
+                runbox_core::identity::deprovision(&account_name)?;
+                println!("deprovisioned {account_name}");
+            }
 
             Ok(())
         }

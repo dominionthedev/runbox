@@ -41,15 +41,33 @@ pub struct ProvisionedAccount {
     pub home: PathBuf,
 }
 
-pub fn provision(box_name: &str, shell: &str) -> anyhow::Result<ProvisionedAccount> {
+/// `project_dir` is recorded on the account (dscl `Comment`) — the account
+/// name is derived from the box name alone, so two projects that share a
+/// name map to the same account. See `recorded_project`.
+pub fn provision(
+    box_name: &str,
+    shell: &str,
+    project_dir: &std::path::Path,
+) -> anyhow::Result<ProvisionedAccount> {
     let account_name = account_name_for_box(box_name);
     let group_name = account_name.clone();
 
     if account_exists(&account_name)? {
-        anyhow::bail!(
-            "account {account_name} already exists — run `runbox destroy` or `runbox doctor`"
-        );
+        match recorded_project(&account_name)? {
+            Some(owner) if !same_dir(&owner, project_dir) => anyhow::bail!(
+                "box name {box_name:?} is already built for another project ({}) as {account_name} — \
+                 rename this box in box.toml, or run `runbox destroy` in that project",
+                owner.display()
+            ),
+            _ => anyhow::bail!(
+                "account {account_name} already exists — run `runbox destroy` first, or `runbox doctor`"
+            ),
+        }
     }
+    let project_dir = std::fs::canonicalize(project_dir)?;
+    let project_str = project_dir
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF8 project path"))?;
 
     let uid = find_available_uid()?;
     let gid = find_available_gid()?;
@@ -57,6 +75,14 @@ pub fn provision(box_name: &str, shell: &str) -> anyhow::Result<ProvisionedAccou
 
     create_group(&group_name, gid)?;
     create_user(&account_name, &group_name, uid, gid, &home, box_name)?;
+    run_sudo(&[
+        "dscl",
+        ".",
+        "-create",
+        &format!("/Users/{account_name}"),
+        "Comment",
+        project_str,
+    ])?;
     create_home_dir(&home, uid, gid)?;
     write_default_rc(&home, uid, gid, box_name, shell)?;
     register_managed_account(&account_name)?;
@@ -85,6 +111,110 @@ pub fn deprovision(account_name: &str) -> anyhow::Result<()> {
     unregister_managed_account(account_name)?;
 
     Ok(())
+}
+
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The project directory recorded at provision time, or None for
+/// accounts provisioned before this was recorded.
+pub fn recorded_project(account_name: &str) -> anyhow::Result<Option<PathBuf>> {
+    let output = Command::new("dscl")
+        .args([".", "-read", &format!("/Users/{account_name}"), "Comment"])
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(parse_dscl_value(&String::from_utf8_lossy(&output.stdout), "Comment").map(PathBuf::from))
+}
+
+/// dscl prints `Key: value`, or `Key:\n value` when the value contains a
+/// space.
+fn parse_dscl_value(out: &str, key: &str) -> Option<String> {
+    let rest = out.trim_start().strip_prefix(key)?.strip_prefix(':')?;
+    let v = rest.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// Whose box is this? `Ours` when the account was provisioned for
+/// `project_dir` (or predates ownership recording); `Other` names the
+/// project it was provisioned for.
+pub enum Ownership {
+    Ours,
+    Other(PathBuf),
+}
+
+pub fn ownership(account_name: &str, project_dir: &std::path::Path) -> anyhow::Result<Ownership> {
+    Ok(match recorded_project(account_name)? {
+        Some(owner) if !same_dir(&owner, project_dir) => Ownership::Other(owner),
+        _ => Ownership::Ours,
+    })
+}
+
+/// (uid, gid) of an existing account.
+pub fn ids_of(account_name: &str) -> anyhow::Result<(u32, u32)> {
+    let c = std::ffi::CString::new(account_name)?;
+    // SAFETY: getpwnam returns NULL or a pointer to static storage; both
+    // fields are copied out immediately.
+    unsafe {
+        let pw = libc::getpwnam(c.as_ptr());
+        if pw.is_null() {
+            anyhow::bail!("no such account: {account_name}");
+        }
+        Ok(((*pw).pw_uid, (*pw).pw_gid))
+    }
+}
+
+/// SIGKILLs every process running as the box account, repeating until
+/// none are left (a process can fork between pkill's scan and its kill).
+/// Needed before teardown: an open `runbox shell` would otherwise keep
+/// running as a uid that no longer has an account — one a future box can
+/// be assigned — and could race the ACL/ownership walks below.
+pub fn kill_all_processes(account_name: &str) -> anyhow::Result<()> {
+    let (uid, _) = ids_of(account_name)?;
+    let uid = uid.to_string();
+    for _ in 0..20 {
+        // pkill: 0 = matched and signalled, 1 = nothing matched.
+        let status = Command::new("sudo")
+            .args(["pkill", "-KILL", "-U", &uid])
+            .status()?;
+        match status.code() {
+            Some(1) => return Ok(()),
+            Some(0) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => anyhow::bail!("sudo pkill -KILL -U {uid} failed ({status})"),
+        }
+    }
+    anyhow::bail!("processes for {account_name} kept reappearing after 20 kill rounds")
+}
+
+/// Hands every file the box account owns under `dir` back to
+/// `to_uid:to_gid`. Without this, box-created files (node_modules,
+/// target/, caches in granted write paths) outlive the account owned by a
+/// bare uid — which a later box can be assigned, inheriting them.
+///
+/// Only safe once no box process is left (kill_all_processes): `chown -h`
+/// never follows a final symlink, but a live box process could swap an
+/// intermediate directory for one mid-walk. Nothing else can write here
+/// with the box's rights, and the host user is trusted.
+pub fn reclaim_files(
+    account_name: &str,
+    dir: &std::path::Path,
+    to_uid: u32,
+    to_gid: u32,
+) -> anyhow::Result<()> {
+    let (uid, _) = ids_of(account_name)?;
+    let dir_str = dir
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF8 path"))?;
+    let owner = format!("{to_uid}:{to_gid}");
+    let uid = uid.to_string();
+    run_sudo(&[
+        "find", "-H", dir_str, "-user", &uid, "-exec", "chown", "-h", &owner, "{}", "+",
+    ])
 }
 
 /// Detects accounts registered but missing from the directory service
@@ -374,4 +504,22 @@ fn read_registry() -> anyhow::Result<Vec<String>> {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dscl_value;
+
+    #[test]
+    fn dscl_values() {
+        assert_eq!(
+            parse_dscl_value("Comment: /Users/me/proj\n", "Comment").as_deref(),
+            Some("/Users/me/proj")
+        );
+        assert_eq!(
+            parse_dscl_value("Comment:\n /Users/me/My Proj\n", "Comment").as_deref(),
+            Some("/Users/me/My Proj")
+        );
+        assert_eq!(parse_dscl_value("No such key: Comment\n", "Comment"), None);
+    }
 }
