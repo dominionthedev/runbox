@@ -24,6 +24,19 @@
   project dir and `[permissions]` paths. macOS home directories are `0755`,
   so DAC alone left world-readable files such as `~/.npmrc` readable.
 
+- ACL grant/revoke no longer follow symlinks. `chmod -R` walks without
+  following links but applies the ACL through `acl_set_file`, which does,
+  so every symlink in a granted tree granted the box on its target — via
+  the sudo fallback, root-owned targets included. The walk is now
+  `find -H … ( -type f -o -type d ) -exec chmod -h …`.
+- `destroy` kills every process running as the box account before
+  touching anything, and hands files the box created back to the invoking
+  user before deleting the account. They used to be left owned by a bare
+  uid that a later box could be assigned.
+- Each box account records the project it was built for. `build`,
+  `exec`/`shell`/`start` and `destroy` refuse a same-named box built for a
+  different project. `destroy` from another project used to delete it.
+
 ### Fixed
 - Hooks run via `$SHELL -c`; they were exec'd as a single raw argv element.
 - Exec-form commands (`runbox exec npm install`, `[run].cmd = [...]`) are
@@ -36,3 +49,12 @@
 - `box.lock`'s `config_hash` is stable across runs (`[env].set` is now
   ordered).
 - `runbox init` escapes the values it writes and validates the result.
+- `destroy` failing partway with "Entry not found when attempting delete".
+  Links and their targets both tried to remove the same entry, and the
+  sudo fallback pass re-hit every file the unprivileged pass had already
+  cleaned. Revoke now treats "nothing to remove" as success, always walks
+  the whole tree, and the retry loop is gone. Re-running `destroy` only
+  looked like it converged before, because the top-level directory was
+  already clean.
+- Ctrl-Z in an interactive box hung the terminal. Stops are now relayed to
+  the invoking shell; `fg` and `bg` work.
