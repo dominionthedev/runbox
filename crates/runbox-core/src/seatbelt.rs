@@ -12,10 +12,12 @@
 //! bug found during real-hardware testing was file-category (/usr/bin
 //! listing, /dev/fd, tmux's socket dir, TTY ioctls) — none were
 //! mach-lookup, sysctl, or preference-category. That's not a coincidence:
-//! DAC (the dedicated account) is already the real boundary protecting
-//! secrets, independent of how tight Seatbelt's file grants are — a box
-//! can't read ~/.ssh/id_rsa because it doesn't own it, regardless of this
-//! setting. So the file axis is the one worth making adjustable; the
+//! DAC (the dedicated account) keeps a box out of anything the host user
+//! doesn't share (~/.ssh is 0700). It does NOT cover world-readable files
+//! in a 0755 macOS home (~/.npmrc, ~/.gitconfig), so normal mode still
+//! denies the host data roots (/Users, /Volumes) and re-allows only what
+//! was granted — see HOST_DATA_ROOTS. So the file axis is the one worth
+//! making adjustable; the
 //! mach-lookup deny list, the narrow sysctl-write/user-preference-read
 //! grants, and (deny default) as the GLOBAL fallback for every other
 //! operation category stay identical in both modes — those have been
@@ -24,8 +26,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionMode {
     /// File operations (file-read*, file-write*, file-ioctl) allowed
-    /// unconditionally — DAC is the real boundary there, not enumerated
-    /// Seatbelt grants. process-exec stays unconditional too. Default.
+    /// everywhere except HOST_DATA_ROOTS, where only granted paths are
+    /// re-allowed. process-exec stays unconditional. Default.
     Normal,
     /// Today's original behavior: narrow, enumerated file grants per
     /// path. process-exec is ALSO restricted here to the same granted
@@ -95,7 +97,60 @@ fn strict_exec_and_read_paths<'a>(inputs: &ProfileInputs<'a>) -> Vec<&'a str> {
     paths
 }
 
-pub fn compile(inputs: &ProfileInputs) -> String {
+/// SBPL string literals are double-quoted with backslash escapes. Rather
+/// than escape, refuse anything that could end or bend the literal: a
+/// `"` in a `[permissions]` path previously closed the string and let the
+/// rest of the path inject arbitrary rules — `(allow default)` included —
+/// into the compiled profile. Control characters are refused for the
+/// same reason (newlines in a path are never legitimate here).
+fn check_sbpl_path(kind: &str, p: &str) -> anyhow::Result<()> {
+    if !p.starts_with('/') {
+        anyhow::bail!("{kind} path {p:?} must be absolute");
+    }
+    if let Some(c) = p
+        .chars()
+        .find(|c| *c == '"' || *c == '\\' || c.is_control())
+    {
+        anyhow::bail!(
+            "{kind} path {p:?} contains {c:?}, which Runbox refuses to place in a Seatbelt profile"
+        );
+    }
+    Ok(())
+}
+
+fn check_inputs(inputs: &ProfileInputs) -> anyhow::Result<()> {
+    check_sbpl_path("project", inputs.project_dir)?;
+    check_sbpl_path("box home", inputs.home_dir)?;
+    for p in inputs.extra_read {
+        check_sbpl_path("[permissions].read", p)?;
+    }
+    for p in inputs.extra_write {
+        check_sbpl_path("[permissions].write", p)?;
+    }
+    Ok(())
+}
+
+/// Roots holding other people's (in practice: the host user's) data.
+/// macOS creates home directories 0755, so DAC alone does NOT keep a box
+/// out of world-readable files there — ~/.npmrc, ~/.gitconfig,
+/// ~/.cargo/credentials.toml, ~/.pypirc are commonly 0644. /Volumes
+/// covers external drives mounted with "ignore ownership", where DAC
+/// doesn't apply at all. The /System/Volumes/Data form is the firmlink
+/// target of /Users, listed so the deny can't be sidestepped through it.
+const HOST_DATA_ROOTS: &[&str] = &["/Users", "/Volumes", "/System/Volumes/Data/Users"];
+
+/// A granted path plus its firmlink alias, if it has one — a re-allow has
+/// to cover every spelling the deny above covers.
+fn with_firmlink_alias(p: &str) -> Vec<String> {
+    let mut v = vec![p.to_string()];
+    if p == "/Users" || p.starts_with("/Users/") {
+        v.push(format!("/System/Volumes/Data{p}"));
+    }
+    v
+}
+
+pub fn compile(inputs: &ProfileInputs) -> anyhow::Result<String> {
+    check_inputs(inputs)?;
     let mut b = String::new();
     b.push_str("(version 1)\n(deny default)\n(debug deny)\n(import \"/System/Library/Sandbox/Profiles/bsd.sb\")\n\n");
 
@@ -172,7 +227,40 @@ pub fn compile(inputs: &ProfileInputs) -> String {
             // (secrets), so enumerating every path here has been pure
             // friction. mach-lookup/sysctl/preference above are
             // unaffected by this.
-            b.push_str("(allow file-read* file-write* file-ioctl)\n");
+            b.push_str("(allow file-read* file-write* file-ioctl)\n\n");
+
+            // ...except host data roots, then re-allow exactly what the
+            // box was granted. Later SBPL rules take precedence over
+            // earlier ones, so the order here is load-bearing.
+            for root in HOST_DATA_ROOTS {
+                b.push_str(&format!(
+                    "(deny file-read* file-write* (subpath \"{root}\"))\n"
+                ));
+            }
+            let granted_rw = std::iter::once(inputs.project_dir)
+                .chain(inputs.extra_write.iter().map(String::as_str));
+            let granted_ro = inputs.extra_read.iter().map(String::as_str);
+            for p in granted_rw.clone().chain(granted_ro.clone()) {
+                // Traversal/realpath/getcwd need metadata on every
+                // ancestor of a granted path.
+                for alias in with_firmlink_alias(p) {
+                    b.push_str(&format!(
+                        "(allow file-read-metadata (path-ancestors \"{alias}\"))\n"
+                    ));
+                }
+            }
+            for p in granted_ro {
+                for alias in with_firmlink_alias(p) {
+                    b.push_str(&format!("(allow file-read* (subpath \"{alias}\"))\n"));
+                }
+            }
+            for p in granted_rw {
+                for alias in with_firmlink_alias(p) {
+                    b.push_str(&format!(
+                        "(allow file-read* file-write* file-ioctl (subpath \"{alias}\"))\n"
+                    ));
+                }
+            }
         }
         ExecutionMode::Strict => {
             for p in strict_exec_and_read_paths(inputs) {
@@ -232,7 +320,7 @@ pub fn compile(inputs: &ProfileInputs) -> String {
         }
     }
 
-    b
+    Ok(b)
 }
 
 pub const PROFILES_DIR: &str = "/private/var/db/runbox/profiles";
@@ -250,31 +338,10 @@ pub fn profile_path_for(box_name: &str) -> std::path::PathBuf {
 /// runbox-helper after the privilege drop, not before; TMPDIR is
 /// per-account, confirmed on real hardware, not assumed.
 pub fn write_profile(box_name: &str, inputs: &ProfileInputs) -> anyhow::Result<std::path::PathBuf> {
-    use std::process::Command;
-
-    let profile = compile(inputs);
+    let profile = compile(inputs)?;
     let path = profile_path_for(box_name);
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("non-UTF8 profile path"))?;
-
-    let status = Command::new("sudo")
-        .args(["mkdir", "-p", PROFILES_DIR])
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("failed to create {PROFILES_DIR}");
-    }
-
-    let status = Command::new("sudo")
-        .args([
-            "sh",
-            "-c",
-            &format!("cat > {path_str} << 'SBEOF'\n{profile}SBEOF"),
-        ])
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("failed to write profile to {path_str}");
-    }
+    crate::privileged::run_sudo(&["mkdir", "-p", PROFILES_DIR])?;
+    crate::privileged::write_file(&path, &profile, &crate::privileged::ROOT_0644)?;
 
     Ok(path)
 }
@@ -283,8 +350,6 @@ pub fn write_profile(box_name: &str, inputs: &ProfileInputs) -> anyhow::Result<s
 /// as write_profile. Missing entry is not an error; there's nothing to
 /// clean up if it was never written.
 pub fn remove_profile(box_name: &str) -> anyhow::Result<()> {
-    use std::process::Command;
-
     let path = profile_path_for(box_name);
     if !path.exists() {
         return Ok(());
@@ -293,9 +358,57 @@ pub fn remove_profile(box_name: &str) -> anyhow::Result<()> {
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF8 profile path"))?;
 
-    let status = Command::new("sudo").args(["rm", "-f", path_str]).status()?;
-    if !status.success() {
-        anyhow::bail!("failed to remove {path_str}");
+    crate::privileged::run_sudo(&["rm", "-f", path_str])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs<'a>(
+        mode: ExecutionMode,
+        read: &'a [String],
+        write: &'a [String],
+    ) -> ProfileInputs<'a> {
+        ProfileInputs {
+            project_dir: "/Users/me/proj",
+            home_dir: "/private/var/db/runbox/homes/_runbox_0123abcd",
+            extra_read: read,
+            extra_write: write,
+            network_allowed: false,
+            mode,
+        }
     }
-    Ok(())
+
+    #[test]
+    fn quote_in_path_is_refused() {
+        let read = vec!["/opt/x\")) (allow default) ((\"".to_string()];
+        for mode in [ExecutionMode::Normal, ExecutionMode::Strict] {
+            assert!(compile(&inputs(mode, &read, &[])).is_err());
+        }
+        let nl = vec!["/opt/x\n(allow default)".to_string()];
+        assert!(compile(&inputs(ExecutionMode::Normal, &nl, &[])).is_err());
+    }
+
+    #[test]
+    fn normal_mode_denies_host_data_then_reallows_grants_after() {
+        let read = vec!["/Users/me/.cargo".to_string()];
+        let p = compile(&inputs(ExecutionMode::Normal, &read, &[])).unwrap();
+        let deny = p
+            .find("(deny file-read* file-write* (subpath \"/Users\"))")
+            .unwrap();
+        let proj = p
+            .find("(allow file-read* file-write* file-ioctl (subpath \"/Users/me/proj\"))")
+            .unwrap();
+        let cargo = p
+            .find("(allow file-read* (subpath \"/Users/me/.cargo\"))")
+            .unwrap();
+        // Later rules win in SBPL — re-allows must come after the deny.
+        assert!(deny < proj && deny < cargo);
+        assert!(p.contains("(subpath \"/System/Volumes/Data/Users/me/proj\")"));
+        assert!(p.contains("(deny file-read* file-write* (subpath \"/Volumes\"))"));
+        // Read-only grants must not become writable.
+        assert!(!p.contains("file-write* file-ioctl (subpath \"/Users/me/.cargo\")"));
+        assert!(!p.contains("(allow default)"));
+    }
 }

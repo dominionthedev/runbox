@@ -33,7 +33,7 @@ make install-helper
 | `runbox build`                                      | Provision the box account, compile the Seatbelt profile, load the PF anchor, write box.lock. `exec`/`shell`/headless start all require box.lock to exist. |
 | `runbox exec [cmd...]`                              | Run a command in the box. No args falls back to `[run].cmd`. Interactive boxes only — headless boxes reject this, see below.                              |
 | `runbox shell`                                      | Enter an interactive shell (`[box].shell`) in the box. Interactive boxes only.                                                                            |
-| `runbox setup`                                      | Run `[setup]` (provisioning files + commands/script) against the box account.                                                                             |
+| `runbox setup`                                      | Run `[setup]` (provisioning files + commands/script) against the box account. **Not yet implemented** — parses, then fails.                               |
 | `runbox destroy`                                    | Revoke ACL, delete the box account, unload the PF anchor. Stops any running headless service first.                                                       |
 | `runbox start`                                      | Headless boxes only — register and load a launchd service running `[run].cmd`.                                                                            |
 | `runbox stop`                                       | Stop a running headless box's launchd service.                                                                                                            |
@@ -105,7 +105,7 @@ timeout = "30s"
 set = { NODE_ENV = "development" }
 pass_through = []             # host env vars carried in by name — a real
                                # hole by design, not masked or filtered
-path_extra = []                # appends to PATH, never replaces it — see
+path_extra = []                # prepended to PATH, never replaces it — see
                                 # "Toolchain access" below
 
 [permissions]
@@ -179,14 +179,18 @@ grants, and `(deny default)` as the global fallback for every other
 operation category are identical in both modes.
 
 - **`normal`** (default) — `file-read*`/`file-write*`/`file-ioctl`
-  allowed unconditionally, `process-exec` unrestricted. Every real bug
-  found during real-hardware testing was file-category (directory
-  listing, `/dev/fd`, TTY ioctls, tmux's socket dir) — none were
-  mach-lookup, sysctl, or preference-category. DAC (the dedicated
-  account) is already the actual boundary protecting secrets, regardless
-  of how tight the file grants are — a box can't read `~/.ssh/id_rsa`
-  because it doesn't own it, whether or not Seatbelt's file rules are
-  broad.
+  allowed everywhere **except** `/Users` and `/Volumes`, where only the
+  project dir and `[permissions]` paths are re-allowed (plus metadata on
+  their ancestors, for traversal). `process-exec` unrestricted. Every
+  real bug found during real-hardware testing was file-category
+  (directory listing, `/dev/fd`, TTY ioctls, tmux's socket dir), which is
+  why this mode is otherwise broad. DAC (the dedicated account) keeps a
+  box out of files the host user doesn't share — `~/.ssh` is `0700` — but
+  macOS creates home directories `0755`, so DAC alone does *not* cover
+  world-readable files like `~/.npmrc`, `~/.gitconfig`,
+  `~/.cargo/credentials.toml`. The `/Users` deny covers those; `/Volumes`
+  covers external drives mounted with "ignore ownership", where DAC
+  doesn't apply at all.
 - **`strict`** — narrow, enumerated grants per path (project dir, home
   dir, `[permissions]` paths, system essentials). `process-exec` is
   *also* restricted to those same paths here, deliberately excluding
@@ -218,7 +222,8 @@ read = ["/Users/dominion/.cargo", "/Users/dominion/.rustup"]
 path_extra = ["/Users/dominion/.cargo/bin"]
 ```
 
-`path_extra` only appends to `PATH` — `[env].set` rejects `PATH` outright,
+`path_extra` is prepended to the box's baseline `PATH`, never replacing
+it — `[env].set` rejects `PATH` outright,
 specifically so a config can't silently shadow trusted binaries.
 
 **This alone isn't enough for tools with their own home-directory

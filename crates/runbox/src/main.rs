@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use runbox_core::config::BoxToml;
+use runbox_core::config::{BoxToml, CommandSpec};
 use runbox_core::seatbelt::ProfileInputs;
 use std::env;
 use std::os::unix::process::CommandExt;
@@ -166,12 +166,15 @@ fn resolve_final_command(
 ///
 /// stdio is inherited (`Command::status`, not `.output()`), not piped —
 /// required for readline, job control, and interactive shell behavior.
+///
+/// Returns the child's exit status rather than exiting on failure — the
+/// caller (run_with_hooks) still has on_exit hooks to run.
 fn run_in_box(
     config: &BoxToml,
     account_name: &str,
     command: &[String],
     dir: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<std::process::ExitStatus> {
     let profile_path = runbox_core::seatbelt::profile_path_for(&config.box_.name);
     let profile_path_str = profile_path
         .to_str()
@@ -259,10 +262,17 @@ fn run_in_box(
         }
     }
 
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
-    }
-    Ok(())
+    Ok(status)
+}
+
+/// Shell convention: the exit code if there is one, 128+signal if the
+/// child was killed by a signal.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .or_else(|| status.signal().map(|sig| 128 + sig))
+        .unwrap_or(1)
 }
 
 /// Wraps the main command with on_enter/on_exit hooks — global config's
@@ -278,26 +288,64 @@ fn run_with_hooks(
     dir: Option<&str>,
 ) -> anyhow::Result<()> {
     let global = runbox_core::global_config::load().unwrap_or_default();
+    let shell = config.box_.shell.as_str();
 
-    if let Some(hook) = &global.hooks.on_enter {
-        run_in_box(config, account_name, std::slice::from_ref(hook), dir)?;
-    }
+    // Hooks are always shell-form. They were previously handed to
+    // runbox-helper as a single raw argv element, so `on_enter = "echo
+    // hi"` tried to exec a binary literally named "echo hi".
+    let hook_argv = |hook: &String| CommandSpec::Shell(hook.clone()).resolve(shell);
 
-    if let Some(hook) = &config.hooks.on_enter {
-        run_in_box(config, account_name, std::slice::from_ref(hook), dir)?;
+    // A failing on_enter aborts before the main command — same as the
+    // old behavior, but now exits with the hook's own status.
+    for hook in [&global.hooks.on_enter, &config.hooks.on_enter]
+        .into_iter()
+        .flatten()
+    {
+        let status = run_in_box(config, account_name, &hook_argv(hook), dir)?;
+        if !status.success() {
+            eprintln!("runbox: on_enter hook failed ({status}) — not running the command");
+            std::process::exit(exit_code(status));
+        }
     }
 
     let result = run_in_box(config, account_name, command, dir);
 
-    if let Some(hook) = &config.hooks.on_exit {
-        let _ = run_in_box(config, account_name, std::slice::from_ref(hook), dir);
+    // Best-effort, and now actually reached when the main command fails:
+    // run_in_box used to call process::exit on any non-zero status,
+    // which skipped these entirely.
+    for hook in [&config.hooks.on_exit, &global.hooks.on_exit]
+        .into_iter()
+        .flatten()
+    {
+        match run_in_box(config, account_name, &hook_argv(hook), dir) {
+            Ok(status) if !status.success() => {
+                eprintln!("runbox: on_exit hook failed ({status})")
+            }
+            Err(e) => eprintln!("runbox: on_exit hook failed: {e}"),
+            Ok(_) => {}
+        }
     }
 
-    if let Some(hook) = &global.hooks.on_exit {
-        let _ = run_in_box(config, account_name, std::slice::from_ref(hook), dir);
+    let status = result?;
+    if !status.success() {
+        std::process::exit(exit_code(status));
     }
+    Ok(())
+}
 
-    result
+/// A granted path deleted since build has no ACL left to revoke — skip
+/// it with a note rather than failing the whole teardown halfway.
+fn revoke_if_present(
+    path: &str,
+    account_name: &str,
+    mode: runbox_core::acl::GrantMode,
+) -> anyhow::Result<()> {
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        eprintln!("note: {path} no longer exists — nothing to revoke");
+        return Ok(());
+    }
+    runbox_core::acl::revoke(p, account_name, mode)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -326,15 +374,23 @@ fn main() -> anyhow::Result<()> {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "box".to_string())
             });
+            runbox_core::config::validate_box_name(&box_name)
+                .map_err(|e| anyhow::anyhow!("{e} — pass a valid one with --name"))?;
 
             let mut content = format!(
-                "schema_version = {}\n\n[box]\nname = \"{box_name}\"\nlifecycle = \"persistent\"\ninteractive = {}\nshell = \"/bin/zsh\"\n\n[network]\nmode = \"deny\"\nallowlist = []\n",
+                "schema_version = {}\n\n[box]\nname = {}\nlifecycle = \"persistent\"\ninteractive = {}\nshell = \"/bin/zsh\"\n\n[network]\nmode = \"deny\"\nallowlist = []\n",
                 runbox_core::config::CURRENT_BOX_SPEC_VERSION,
+                runbox_core::config::toml_string(&box_name),
                 !headless
             );
             if let Some(cmd) = run_cmd {
-                content.push_str(&format!("\n[run]\ncmd = \"{cmd}\"\n"));
+                content.push_str(&format!(
+                    "\n[run]\ncmd = {}\n",
+                    runbox_core::config::toml_string(&cmd)
+                ));
             }
+            // Never write a file `runbox` itself would then refuse.
+            runbox_core::config::parse(&content)?;
 
             std::fs::write(&toml_path, content)?;
             println!("wrote {}", toml_path.display());
@@ -543,13 +599,48 @@ fn main() -> anyhow::Result<()> {
 
         Commands::Destroy => {
             let config = load_config()?;
-            let box_name = &config.box_.name;
-            let account_name = runbox_core::identity::account_name_for_box(box_name);
             let project_dir = env::current_dir()?;
 
-            if !config.box_.interactive {
-                let _ = runbox_core::launchd::bootout(box_name);
-                let plist = runbox_core::launchd::plist_path(box_name)?;
+            // Tear down what was BUILT, per box.lock — not what box.toml
+            // says now. Renaming the box or editing [permissions] after a
+            // build previously aimed destroy at the wrong account/anchor
+            // or left the old ACL entries on host paths.
+            let lock = runbox_core::lock::BoxLock::load(&project_dir)?;
+            let (box_name, account_name, interactive) = match &lock {
+                Some(l) => (l.box_name.clone(), l.account_name.clone(), l.interactive),
+                None => (
+                    config.box_.name.clone(),
+                    runbox_core::identity::account_name_for_box(&config.box_.name),
+                    config.box_.interactive,
+                ),
+            };
+            let granted = match lock.as_ref().and_then(|l| l.granted.clone()) {
+                Some(g) => g,
+                None => {
+                    if lock.is_some() {
+                        eprintln!(
+                            "note: box.lock predates grant tracking — revoking [permissions] \
+                             paths from the current box.toml"
+                        );
+                    }
+                    runbox_core::lock::Grants {
+                        read: config.permissions.read.clone(),
+                        write: config.permissions.write.clone(),
+                    }
+                }
+            };
+            if box_name != config.box_.name {
+                eprintln!(
+                    "note: destroying {box_name} as recorded in box.lock (box.toml now says {})",
+                    config.box_.name
+                );
+            }
+            runbox_core::config::validate_box_name(&box_name)
+                .map_err(|e| anyhow::anyhow!("box.lock {e}"))?;
+
+            if !interactive {
+                let _ = runbox_core::launchd::bootout(&box_name);
+                let plist = runbox_core::launchd::plist_path(&box_name)?;
                 if plist.exists() {
                     std::fs::remove_file(&plist)?;
                 }
@@ -564,26 +655,18 @@ fn main() -> anyhow::Result<()> {
                 &account_name,
                 runbox_core::acl::GrantMode::ReadWrite,
             )?;
-            for path in &config.permissions.read {
-                runbox_core::acl::revoke(
-                    std::path::Path::new(path),
-                    &account_name,
-                    runbox_core::acl::GrantMode::ReadOnly,
-                )?;
+            for path in &granted.read {
+                revoke_if_present(path, &account_name, runbox_core::acl::GrantMode::ReadOnly)?;
             }
-            for path in &config.permissions.write {
-                runbox_core::acl::revoke(
-                    std::path::Path::new(path),
-                    &account_name,
-                    runbox_core::acl::GrantMode::ReadWrite,
-                )?;
+            for path in &granted.write {
+                revoke_if_present(path, &account_name, runbox_core::acl::GrantMode::ReadWrite)?;
             }
             println!("revoked acl grants");
 
-            runbox_core::pf::unload_anchor(box_name)?;
+            runbox_core::pf::unload_anchor(&box_name)?;
             println!("unloaded pf anchor: runbox/{box_name}");
 
-            runbox_core::seatbelt::remove_profile(box_name)?;
+            runbox_core::seatbelt::remove_profile(&box_name)?;
             println!("removed seatbelt profile");
 
             runbox_core::identity::deprovision(&account_name)?;

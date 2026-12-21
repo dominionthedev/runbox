@@ -39,6 +39,22 @@ pub struct BoxLock {
     pub config_hash: String,
     pub setup_assets_hash: String,
     pub archive_hash: Option<String>,
+    /// What `build` actually granted, recorded so `destroy` undoes exactly
+    /// that rather than whatever box.toml says now — editing
+    /// [permissions] (or renaming the box) between build and destroy
+    /// previously left the old ACL entries behind on host paths.
+    /// `None` only for locks written before this field existed — destroy
+    /// falls back to box.toml for those.
+    #[serde(default)]
+    pub granted: Option<Grants>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Grants {
+    #[serde(default)]
+    pub read: Vec<String>,
+    #[serde(default)]
+    pub write: Vec<String>,
 }
 
 impl BoxLock {
@@ -137,5 +153,70 @@ pub fn generate(
         config_hash,
         setup_assets_hash,
         archive_hash: None,
+        // The project dir itself isn't recorded — box.lock is committed,
+        // and destroy always runs from (and revokes on) the project dir.
+        granted: Some(Grants {
+            read: config.permissions.read.clone(),
+            write: config.permissions.write.clone(),
+        }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOML: &str = r#"
+schema_version = 1
+[box]
+name = "demo"
+[env]
+set = { A = "1", B = "2", C = "3", D = "4", E = "5", F = "6" }
+[permissions]
+read = ["/opt/x"]
+"#;
+
+    #[test]
+    fn config_hash_is_stable_across_parses() {
+        let a = crate::config::parse(TOML).unwrap();
+        let b = crate::config::parse(TOML).unwrap();
+        assert_eq!(
+            hash_str(&toml::to_string(&a).unwrap()),
+            hash_str(&toml::to_string(&b).unwrap())
+        );
+    }
+
+    #[test]
+    fn records_grants_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("runbox-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::parse(TOML).unwrap();
+        let lock = generate(&config, "_runbox_0123abcd", &dir).unwrap();
+        assert_eq!(
+            lock.granted.as_ref().unwrap().read,
+            vec!["/opt/x".to_string()]
+        );
+        lock.write(&dir).unwrap();
+        let loaded = BoxLock::load(&dir).unwrap().unwrap();
+        assert_eq!(loaded.granted, lock.granted);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_lock_without_grants_still_parses() {
+        let old = r#"
+schema_version = 1
+box_name = "demo"
+account_name = "_runbox_0123abcd"
+runbox_version = "0.1.0"
+created_at = "1"
+locked_at = "1"
+lifecycle = "Persistent"
+interactive = true
+config_hash = "x"
+setup_assets_hash = "y"
+"#;
+        let lock: BoxLock = toml::from_str(old).unwrap();
+        assert!(lock.granted.is_none());
+    }
 }

@@ -11,5 +11,6 @@ pub mod identity;
 pub mod launchd;
 pub mod lock;
 pub mod pf;
+pub mod privileged;
 pub mod seatbelt;
 pub mod setup;

@@ -1,7 +1,7 @@
 //! box.toml schema.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 /// Versions the FORMAT, not the tool — runbox_version (in box.lock)
@@ -133,8 +133,12 @@ fn default_timeout() -> String {
 
 impl NetworkSection {
     /// mode=deny+denylist and mode=allow+allowlist are both rejected —
-    /// each mode only accepts the list that has an effect.
+    /// each mode only accepts the list that has an effect. Every entry
+    /// must also be a plain `host[:port]` — see `validate_network_entry`.
     pub fn validate(&self) -> Result<(), String> {
+        for entry in self.allowlist.iter().chain(self.denylist.iter()) {
+            validate_network_entry(entry)?;
+        }
         match self.mode.as_str() {
             "deny" if !self.denylist.is_empty() => {
                 Err("`denylist` is only valid when network mode = \"allow\"".into())
@@ -150,10 +154,79 @@ impl NetworkSection {
     }
 }
 
+/// Entries are spliced into a PF rules file loaded by root, so they must
+/// be a single token: a newline in an entry previously added an arbitrary
+/// PF rule — for any user, not just the box's. Accepted: a hostname or
+/// IPv4 address (optionally `/prefix`), optionally followed by `:port`.
+/// IPv6 literals aren't supported by pf.rs's host/port split anyway.
+pub fn validate_network_entry(entry: &str) -> Result<(), String> {
+    let bad = || {
+        Err(format!(
+            "network entry {entry:?} must be host[:port] — a hostname or IPv4 address \
+             (optionally /prefix) and an optional port 1-65535"
+        ))
+    };
+    let (host, port) = match entry.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (entry, None),
+    };
+    if let Some(p) = port {
+        match p.parse::<u16>() {
+            Ok(n) if n > 0 && p.bytes().all(|b| b.is_ascii_digit()) => {}
+            _ => return bad(),
+        }
+    }
+    let (addr, prefix) = match host.split_once('/') {
+        Some((a, pfx)) => (a, Some(pfx)),
+        None => (host, None),
+    };
+    if let Some(pfx) = prefix {
+        match pfx.parse::<u8>() {
+            Ok(n) if n <= 32 && pfx.bytes().all(|b| b.is_ascii_digit()) => {}
+            _ => return bad(),
+        }
+    }
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if addr.is_empty() || addr.len() > 253 || !addr.split('.').all(label_ok) {
+        return bad();
+    }
+    Ok(())
+}
+
+/// Box names end up in root-owned paths (profiles/<name>.sb,
+/// pf/<name>.rules), PF anchor names and launchd labels. Previously
+/// unchecked, so `name = "../../x"` sent sudo writes outside Runbox's own
+/// directories. Kept deliberately narrow.
+pub fn validate_box_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "[box] name {name:?} must be 1-64 characters of letters, digits, '-', '_' or '.', \
+             starting with a letter or digit"
+        ))
+    }
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct EnvSection {
+    /// BTreeMap, not HashMap: box.lock's config_hash is computed over the
+    /// re-serialized config, and HashMap's iteration order is randomized
+    /// per process — the same box.toml hashed differently run to run.
     #[serde(default)]
-    pub set: HashMap<String, String>,
+    pub set: BTreeMap<String, String>,
     #[serde(default)]
     pub pass_through: Vec<String>,
     /// Appended to runbox-helper's baseline PATH, never replacing it —
@@ -349,6 +422,13 @@ fn default_retention() -> String {
     "30d".to_string()
 }
 
+/// A TOML basic string with proper escaping — for `runbox init`, which
+/// used to splice values between bare quotes, so a `"` in --run-cmd
+/// produced an unparseable box.toml.
+pub fn toml_string(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
 pub fn parse(raw: &str) -> anyhow::Result<BoxToml> {
     let parsed: BoxToml = toml::from_str(raw)?;
     if parsed.schema_version != CURRENT_BOX_SPEC_VERSION {
@@ -356,6 +436,13 @@ pub fn parse(raw: &str) -> anyhow::Result<BoxToml> {
             "box.toml schema_version {} is not supported — this Runbox expects {}",
             parsed.schema_version,
             CURRENT_BOX_SPEC_VERSION
+        );
+    }
+    validate_box_name(&parsed.box_.name).map_err(|e| anyhow::anyhow!("box.toml {e}"))?;
+    if !parsed.box_.shell.starts_with('/') {
+        anyhow::bail!(
+            "box.toml [box] shell {:?} must be an absolute path",
+            parsed.box_.shell
         );
     }
     parsed
@@ -397,3 +484,91 @@ pub fn load(dir: &std::path::Path) -> anyhow::Result<BoxToml> {
 }
 
 pub type ExecutionRules = HashMap<String, String>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(extra: &str) -> String {
+        format!("schema_version = 1\n[box]\nname = \"demo\"\n{extra}")
+    }
+
+    #[test]
+    fn network_entries() {
+        for ok in [
+            "crates.io:443",
+            "registry.npmjs.org",
+            "10.0.0.0/8",
+            "127.0.0.1:5432",
+        ] {
+            assert!(validate_network_entry(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "host:0",
+            "host:65536",
+            "host:+1",
+            "evil.com\npass out all",
+            "a b",
+            "x;y",
+            "{any}",
+            "10.0.0.0/33",
+            "-bad.com",
+            "host:",
+        ] {
+            assert!(validate_network_entry(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hostile_allowlist_rejected_at_parse() {
+        let t = with("[network]\nallowlist = [\"x.com:443\\npass out all\"]\n");
+        assert!(parse(&t).is_err());
+    }
+
+    #[test]
+    fn box_names() {
+        for ok in ["runbox", "my-app", "api_v2", "a.b", "9lives"] {
+            assert!(validate_box_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "../../x",
+            "a/b",
+            ".hidden",
+            "-x",
+            "a b",
+            "x\"y",
+            &"a".repeat(65),
+        ] {
+            assert!(validate_box_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse("schema_version = 1\n[box]\nname = \"../etc\"\n").is_err());
+    }
+
+    #[test]
+    fn shell_must_be_absolute() {
+        assert!(parse(&with("shell = \"zsh\"\n")).is_err());
+        assert!(parse(&with("shell = \"/bin/bash\"\n")).is_ok());
+    }
+
+    #[test]
+    fn toml_string_round_trips_hostile_values() {
+        for v in [r#"echo "hi""#, "a\\b", "line\nbreak", "''' \"\"\""] {
+            let doc = format!("v = {}", toml_string(v));
+            let parsed: toml::Value = toml::from_str(&doc).unwrap();
+            assert_eq!(parsed["v"].as_str(), Some(v));
+        }
+    }
+
+    #[test]
+    fn resolve_argv_forms() {
+        let one = vec!["echo $HOME".to_string()];
+        assert_eq!(
+            resolve_argv(&one, "/bin/zsh"),
+            ["/bin/zsh", "-c", "echo $HOME"]
+        );
+        let two = vec!["npm".to_string(), "install".to_string()];
+        assert_eq!(resolve_argv(&two, "/bin/zsh"), two);
+    }
+}

@@ -142,13 +142,19 @@ pub fn revoke(path: &Path, account_name: &str, mode: GrantMode) -> anyhow::Resul
 /// lacks), so a positive RO substring match alone can't distinguish
 /// "this path has RO" from "this path has RW" — `add_subdirectory` only
 /// ever appears in the RW ace, giving an unambiguous signal either way.
+///
+/// `ls -led`, not `ls -le`: without -d, a directory argument lists its
+/// CONTENTS' ACLs, never its own — an empty directory always read as
+/// "not granted" (so grant re-added a duplicate ACE), and a directory
+/// whose children carried inherited entries read as granted regardless
+/// of its own state.
 pub fn is_granted(path: &Path, account_name: &str, mode: GrantMode) -> anyhow::Result<bool> {
     let path_str = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF8 path"))?;
-    let output = Command::new("ls").args(["-le", path_str]).output()?;
+    let output = Command::new("ls").args(["-led", path_str]).output()?;
     if !output.status.success() {
-        anyhow::bail!("ls -le failed for {path_str} — does it exist?");
+        anyhow::bail!("ls -led failed for {path_str} — does it exist?");
     }
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(text.lines().any(|line| {

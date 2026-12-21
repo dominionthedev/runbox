@@ -1,11 +1,13 @@
 // runbox-helper — the only privileged component in Runbox.
 //
-// Usage: runbox-helper <box-account-name> [--seatbelt-profile <path>]
+// Usage: runbox-helper <box-account-name> --seatbelt-profile <path>
 //        [--env KEY=VALUE ...] [--path-extra <dir> ...] -- <binary-path> [args...]
 //
 // Installed setuid-root. Order, verified on real hardware before this was
 // written (not assumed):
-//   1. validate account name + managed-account registry
+//   1. validate account name + managed-account registry; validate and
+//      read the Seatbelt profile (mandatory — see load_profile) while
+//      still root, so the file that's validated is the file applied
 //   2. setgid/setuid — drop privilege, irreversible
 //   3. confstr(_CS_DARWIN_USER_TEMP_DIR) — per-account; must run AFTER
 //      the drop, since it resolves the CALLING process's own temp dir,
@@ -20,7 +22,8 @@
 //      is the box's own unprivileged account sandboxing itself; not a
 //      privilege-relevant step, no elevated capability involved.
 //   6. --env pairs applied
-//   7. execv
+//   7. execvp — PATH lookup against the box's own PATH (baseline plus
+//      --path-extra), so exec-form commands like `npm install` resolve
 //
 // No shell. No third-party crates beyond libc. sandbox_init_with_parameters
 // has no public binding in the libc crate (private/deprecated Apple API,
@@ -74,7 +77,7 @@ fn fail(msg: &str) -> ExitCode {
 
 struct ParsedArgs {
     account_name: String,
-    seatbelt_profile: Option<String>,
+    seatbelt_profile: String,
     env_pairs: Vec<(String, String)>,
     path_extra: Vec<String>,
     binary_path: String,
@@ -84,7 +87,7 @@ struct ParsedArgs {
 fn parse_args(args: &[String]) -> Result<ParsedArgs, &'static str> {
     if args.len() < 2 {
         return Err(
-            "usage: runbox-helper <account> [--seatbelt-profile <path>] [--env KEY=VALUE ...] [--path-extra <dir> ...] -- <binary> [args...]",
+            "usage: runbox-helper <account> --seatbelt-profile <path> [--env KEY=VALUE ...] [--path-extra <dir> ...] -- <binary> [args...]",
         );
     }
 
@@ -141,6 +144,11 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, &'static str> {
 
     let binary_path = args.get(i).ok_or("missing target binary path")?.clone();
     let binary_args = args[i..].to_vec();
+
+    // Mandatory. It used to be optional, which meant any local user could
+    // run `runbox-helper _runbox_xxx -- /bin/sh` and get an unsandboxed
+    // shell as any registered box account.
+    let seatbelt_profile = seatbelt_profile.ok_or("--seatbelt-profile is required")?;
 
     Ok(ParsedArgs {
         account_name,
@@ -200,16 +208,34 @@ fn resolve_tty_device() -> String {
     cstr.to_string_lossy().into_owned()
 }
 
-fn apply_sandbox(profile_path: &str, real_tmpdir: &str, tty_device: &str) -> Result<(), String> {
-    if !profile_path.starts_with(PROFILES_DIR) {
+/// Validates and reads the profile while still root. A plain
+/// `starts_with(PROFILES_DIR)` check (the previous version) also accepted
+/// `PROFILES_DIR/../../../tmp/evil.sb`; the path is canonicalized first
+/// now, and must sit directly in PROFILES_DIR. The file must also be
+/// root-owned and not group/world-writable — PROFILES_DIR is created by
+/// root, but this doesn't rely on that alone.
+fn load_profile(profile_path: &str) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let real = std::fs::canonicalize(profile_path)
+        .map_err(|e| format!("resolving {profile_path}: {e}"))?;
+    if real.parent() != Some(std::path::Path::new(PROFILES_DIR)) {
         return Err(format!(
-            "refusing profile outside {PROFILES_DIR}: {profile_path}"
+            "refusing profile outside {PROFILES_DIR}: {}",
+            real.display()
         ));
     }
+    let meta = std::fs::metadata(&real).map_err(|e| format!("stat {}: {e}", real.display()))?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "refusing profile {}: must be a regular file owned by root, not group/world-writable",
+            real.display()
+        ));
+    }
+    std::fs::read_to_string(&real).map_err(|e| format!("reading {}: {e}", real.display()))
+}
 
-    let profile_text = std::fs::read_to_string(profile_path)
-        .map_err(|e| format!("reading {profile_path}: {e}"))?;
-
+fn apply_sandbox(profile_text: String, real_tmpdir: &str, tty_device: &str) -> Result<(), String> {
     let c_profile =
         CString::new(profile_text).map_err(|_| "profile contains interior NUL".to_string())?;
     let tmpdir_key = CString::new("TMPDIR").unwrap();
@@ -260,6 +286,10 @@ fn main() -> ExitCode {
     if !is_runbox_managed_account(&parsed.account_name) {
         return fail("account is not registered as Runbox-managed");
     }
+    let profile_text = match load_profile(&parsed.seatbelt_profile) {
+        Ok(t) => t,
+        Err(e) => return fail(&e),
+    };
 
     // SAFETY: documented libc entry points. gid must be set before uid,
     // or the process loses the privilege needed to set it.
@@ -313,17 +343,15 @@ fn main() -> ExitCode {
 
     // Everything below runs as the unprivileged box account — no elevated
     // capability left to lose.
-    if let Some(profile_path) = &parsed.seatbelt_profile {
-        let real_tmpdir = match resolve_real_tmpdir() {
-            Ok(t) => t,
-            Err(e) => return fail(&e),
-        };
-        env::set_var("TMPDIR", &real_tmpdir);
+    let real_tmpdir = match resolve_real_tmpdir() {
+        Ok(t) => t,
+        Err(e) => return fail(&e),
+    };
+    env::set_var("TMPDIR", &real_tmpdir);
 
-        let tty_device = resolve_tty_device();
-        if let Err(e) = apply_sandbox(profile_path, &real_tmpdir, &tty_device) {
-            return fail(&e);
-        }
+    let tty_device = resolve_tty_device();
+    if let Err(e) = apply_sandbox(profile_text, &real_tmpdir, &tty_device) {
+        return fail(&e);
     }
 
     for (key, value) in &parsed.env_pairs {
@@ -346,18 +374,97 @@ fn main() -> ExitCode {
         env::set_var("PATH", extended);
     }
 
-    let c_binary = CString::new(parsed.binary_path.as_str()).expect("no interior NUL");
-    let c_args: Vec<CString> = parsed
+    // Args come from the command line, so an interior NUL is impossible
+    // in practice — but this binary is setuid, so fail cleanly, not panic.
+    let Ok(c_binary) = CString::new(parsed.binary_path.as_str()) else {
+        return fail("target binary contains an interior NUL");
+    };
+    let Ok(c_args) = parsed
         .binary_args
         .iter()
-        .map(|a| CString::new(a.as_str()).expect("no interior NUL"))
-        .collect();
+        .map(|a| CString::new(a.as_str()))
+        .collect::<Result<Vec<CString>, _>>()
+    else {
+        return fail("argument contains an interior NUL");
+    };
     let mut c_argv: Vec<*const c_char> = c_args.iter().map(|a| a.as_ptr()).collect();
     c_argv.push(std::ptr::null());
 
+    // execvp, not execv: exec-form commands (`runbox exec npm install`,
+    // `[run].cmd = ["npm", "run", "dev"]`) pass a bare name, which execv
+    // never resolves against PATH. Resolution happens here, after the
+    // privilege drop and sandbox, against the box's own PATH.
     unsafe {
-        libc::execv(c_binary.as_ptr(), c_argv.as_ptr());
+        libc::execvp(c_binary.as_ptr(), c_argv.as_ptr());
     }
 
-    fail("execv failed")
+    let err = std::io::Error::last_os_error();
+    fail(&format!("exec {} failed: {err}", parsed.binary_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn profile_is_mandatory() {
+        let a = args(&["runbox-helper", "_runbox_0123abcd", "--", "/bin/sh"]);
+        assert!(parse_args(&a).is_err());
+    }
+
+    #[test]
+    fn parses_full_invocation() {
+        let a = args(&[
+            "runbox-helper",
+            "_runbox_0123abcd",
+            "--seatbelt-profile",
+            "/private/var/db/runbox/profiles/x.sb",
+            "--env",
+            "A=b=c",
+            "--path-extra",
+            "/opt/bin",
+            "--",
+            "npm",
+            "install",
+        ]);
+        let p = parse_args(&a).unwrap();
+        assert_eq!(p.seatbelt_profile, "/private/var/db/runbox/profiles/x.sb");
+        assert_eq!(p.env_pairs, vec![("A".to_string(), "b=c".to_string())]);
+        assert_eq!(p.path_extra, vec!["/opt/bin".to_string()]);
+        assert_eq!(p.binary_path, "npm");
+        assert_eq!(p.binary_args, args(&["npm", "install"]));
+    }
+
+    #[test]
+    fn rejects_path_override() {
+        let a = args(&[
+            "runbox-helper",
+            "_runbox_0123abcd",
+            "--seatbelt-profile",
+            "/p.sb",
+            "--env",
+            "PATH=/evil",
+            "--",
+            "sh",
+        ]);
+        assert!(parse_args(&a).is_err());
+    }
+
+    #[test]
+    fn profile_outside_dir_is_refused_even_via_dotdot() {
+        let p = format!("{PROFILES_DIR}/../../../../etc/hosts");
+        assert!(load_profile(&p).is_err());
+    }
+
+    #[test]
+    fn account_name_scheme() {
+        assert!(is_valid_account_name("_runbox_0123abcd"));
+        assert!(!is_valid_account_name("_runbox_0123ABCD"));
+        assert!(!is_valid_account_name("_runbox_0123abc"));
+        assert!(!is_valid_account_name("root"));
+    }
 }

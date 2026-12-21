@@ -6,6 +6,7 @@
 //! already sets the anchor context.
 
 use crate::config::NetworkSection;
+use crate::privileged::run_sudo;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -73,7 +74,17 @@ pub fn ensure_pf_conf_stub_installed() -> anyhow::Result<()> {
         return Ok(());
     }
     run_sudo(&["cp", PF_CONF, &format!("{PF_CONF}.runbox-backup")])?;
-    run_sudo(&["sh", "-c", &format!("echo '{ANCHOR_STUB}' >> {PF_CONF}")])?;
+    let mut updated = current;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(ANCHOR_STUB);
+    updated.push('\n');
+    crate::privileged::write_file(
+        std::path::Path::new(PF_CONF),
+        &updated,
+        &crate::privileged::ROOT_0644,
+    )?;
     run_sudo(&["pfctl", "-f", PF_CONF])?;
     Ok(())
 }
@@ -88,11 +99,7 @@ pub fn load_anchor(box_name: &str, account_name: &str, net: &NetworkSection) -> 
         .ok_or_else(|| anyhow::anyhow!("non-UTF8 rules path"))?;
 
     run_sudo(&["mkdir", "-p", RULES_DIR])?;
-    run_sudo(&[
-        "sh",
-        "-c",
-        &format!("cat > {rules_path_str} << 'PFEOF'\n{rules}PFEOF"),
-    ])?;
+    crate::privileged::write_file(&rules_path, &rules, &crate::privileged::ROOT_0644)?;
 
     let enable = Command::new("sudo").args(["pfctl", "-e"]).output()?;
     let stderr = String::from_utf8_lossy(&enable.stderr);
@@ -123,10 +130,32 @@ fn rules_path_for(box_name: &str) -> PathBuf {
     PathBuf::from(RULES_DIR).join(format!("{box_name}.rules"))
 }
 
-fn run_sudo(args: &[&str]) -> anyhow::Result<()> {
-    let status = Command::new("sudo").args(args).status()?;
-    if !status.success() {
-        anyhow::bail!("command failed: sudo {}", args.join(" "));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deny_mode_rules() {
+        let net = NetworkSection {
+            allowlist: vec!["crates.io:443".into(), "10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        let rules = generate_rules("_runbox_0123abcd", &net).unwrap();
+        assert_eq!(
+            rules,
+            "block out proto {tcp udp} user _runbox_0123abcd\n\
+             pass out proto tcp to crates.io port 443 user _runbox_0123abcd\n\
+             pass out proto tcp to 10.0.0.0/8 user _runbox_0123abcd\n\
+             pass out proto udp to 127.0.0.1 port 53 user _runbox_0123abcd\n"
+        );
     }
-    Ok(())
+
+    #[test]
+    fn injected_entry_never_reaches_rules() {
+        let net = NetworkSection {
+            allowlist: vec!["x.com\npass out all".into()],
+            ..Default::default()
+        };
+        assert!(generate_rules("_runbox_0123abcd", &net).is_err());
+    }
 }
