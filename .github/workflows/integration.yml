@@ -1,0 +1,30 @@
+name: Integration (macOS)
+
+# Real end-to-end run: provisions a box account, loads PF rules, applies
+# Seatbelt and ACLs on a disposable GitHub macOS runner (passwordless
+# sudo). See tests/integration/macos.sh.
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build
+        run: cargo build --workspace --release
+
+      - name: install runbox-helper (setuid root)
+        run: make install-helper
+
+      - name: end-to-end
+        run: bash tests/integration/macos.sh "$PWD/target/release/runbox"
