@@ -5,34 +5,63 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Everything that doesn't need a Mac runs on Linux: GitHub's macOS pools
+# regularly fail to assign a runner at all ("not acquired ... capacity
+# constraints"), and that shouldn't block lint and the core tests. Only
+# what genuinely needs macOS (the helper's tests, a real macOS build, the
+# tooling check) waits for a macOS runner — plus the end-to-end run in
+# integration.yml.
 jobs:
-  build:
-    runs-on: macos-latest
+  lint:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
 
       - name: fmt check
         run: cargo fmt --all -- --check
 
-      - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: build
-        run: cargo build --workspace
-
-      - name: test
-        run: cargo test --workspace
+      # Type-checks and lints the macOS build, helper included, without a
+      # Mac: clippy never links, so no Apple linker/SDK is needed.
+      - name: clippy (macOS target)
+        run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
 
       - name: runbox-helper dependency guard
         run: python3 scripts/check_helper_deps.py
 
-  env-check:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # runbox-core and the CLI's tests are platform-independent logic
+      # (validation, escaping, profile/rule generation, lock). The helper
+      # uses Darwin-only libc constants, so its tests run in `macos` below.
+      - name: test (core + cli)
+        run: cargo test --workspace --exclude runbox-helper
+
+  macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build
+        run: cargo build --workspace
+
+      - name: test runbox-helper
+        run: cargo test -p runbox-helper
+
       - name: verify required macOS tooling is present
         run: python3 scripts/check_env.py --ci
