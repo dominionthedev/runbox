@@ -60,6 +60,12 @@
   the invoking shell; `fg` and `bg` work.
 
 ### Added
+- `runbox setup`: provisions files into the box's home and runs
+  `[setup]` commands or a script, global `[defaults.setup]` first. Runs
+  entirely as the box account — provisioning streams a host-side `tar`
+  into the box rather than writing its home as root. Sources are confined
+  to `.runbox/setup/` / `~/.config/runbox/setup/`, with no `..`, absolute
+  paths or symlinks.
 - End-to-end macOS integration test (`tests/integration/macos.sh`, run by
   the "Integration (macOS)" workflow on every push): 50 checks covering
   build, exec/hooks, Seatbelt and PF isolation, helper hardening,
