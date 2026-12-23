@@ -33,7 +33,7 @@ make install-helper
 | `runbox build`                                      | Provision the box account, compile the Seatbelt profile, load the PF anchor, write box.lock. `exec`/`shell`/headless start all require box.lock to exist. |
 | `runbox exec [cmd...]`                              | Run a command in the box. No args falls back to `[run].cmd`. Interactive boxes only — headless boxes reject this, see below.                              |
 | `runbox shell`                                      | Enter an interactive shell (`[box].shell`) in the box. Interactive boxes only.                                                                            |
-| `runbox setup`                                      | Run `[setup]` (provisioning files + commands/script) against the box account. **Not yet implemented** — parses, then fails.                               |
+| `runbox setup`                                      | Provision files into the box's home and run `[setup]` commands/script as the box account — global defaults first, then the project's. See "Setup" below. |
 | `runbox destroy`                                    | Tear down what `build` made: stop the headless service, kill the box's processes, revoke ACLs, hand box-created files back to you, unload the PF anchor, delete the account. |
 | `runbox start`                                      | Headless boxes only — register and load a launchd service running `[run].cmd`.                                                                            |
 | `runbox stop`                                       | Stop a running headless box's launchd service.                                                                                                            |
@@ -121,7 +121,7 @@ on_enter = "echo entering box"
 on_exit = "echo leaving box"
 
 [setup]
-provision = [{ src = "npmrc.template", dest = ".npmrc" }]
+provision = [{ src = "npmrc.template", dest = ".npmrc" }]   # src: .runbox/setup/, dest: box home
 commands = ["npm ci"]         # mutually exclusive with `script`
 
 [audit]
@@ -145,6 +145,31 @@ interval = "24h"
 on_enter = ""
 on_exit = ""
 ```
+
+## Setup
+
+`runbox setup` (after `runbox build`) applies `[defaults.setup]` from
+`~/.config/runbox/config.toml` first, then the project's own `[setup]`,
+stopping at the first failure. Everything runs **as the box account**,
+through `runbox-helper`, under the same Seatbelt profile, PF rules and
+`[env]` as `runbox exec` — nothing in setup runs as root.
+
+- **`provision`** copies `src` to `dest`. `src` is relative to
+  `.runbox/setup/` (project) or `~/.config/runbox/setup/` (global);
+  `dest` is relative to the box's home. Files and directories both work;
+  re-running replaces `dest`. Your side streams a `tar` of `src` into a
+  `tar -x` running inside the box, so the box writes its own home and a
+  symlink planted there can't redirect anything. Sources may not be
+  absolute, contain `..`, or contain symlinks anywhere on their path —
+  `box.toml` comes with the repo, and a cloned project must not be able to
+  copy your `~/.ssh` into its box.
+- **`commands`** run one by one as `[box].shell -c '<cmd>'`, from the
+  project root.
+- **`script`** (instead of `commands`) is fed to `[box].shell` on stdin,
+  from the project root. Its `#!` line is not used, and it shouldn't read
+  stdin itself.
+
+Setup state lives in the box's home and persists until `runbox destroy`.
 
 ## Headless boxes
 

@@ -199,29 +199,10 @@ fn run_in_box(
     command: &[String],
     dir: Option<&str>,
 ) -> anyhow::Result<std::process::ExitStatus> {
-    let profile_path = runbox_core::seatbelt::profile_path_for(&config.box_.name);
-    let profile_path_str = profile_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("non-UTF8 profile path"))?;
-
-    let env_args = runbox_core::env::build_helper_args(&config.env)?;
-
-    let mut cmd = std::process::Command::new(runbox_core::identity::HELPER_INSTALL_PATH);
+    let mut cmd = runbox_core::helper::command(config, account_name, command)?;
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    cmd.arg(account_name);
-    cmd.arg("--seatbelt-profile").arg(profile_path_str);
-    cmd.args(&env_args);
-    // SHELL reflects [box].shell — what the box declares as its shell,
-    // not whatever the host happens to use. Confirmed missing entirely
-    // via shelldoctor. Set here (not inside runbox-helper like TERM/LANG)
-    // because box.toml's parsed config is only available on the CLI
-    // side; SHELL is treated as a protected key, same as HOME/USER/PATH
-    // — [env].set cannot override it, see config::PROTECTED_KEYS.
-    cmd.arg("--env").arg(format!("SHELL={}", config.box_.shell));
-    cmd.arg("--");
-    cmd.args(command);
 
     // The child ONLY sets its own new process group here — it must NOT
     // call tcsetpgrp itself. Doing so was the bug in the previous fix:
@@ -242,12 +223,7 @@ fn run_in_box(
         });
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        anyhow::anyhow!(
-            "failed to invoke {}: {e} — is runbox-helper installed? (make install-helper)",
-            runbox_core::identity::HELPER_INSTALL_PATH
-        )
-    })?;
+    let mut child = cmd.spawn().map_err(runbox_core::helper::spawn_error)?;
     let child_pid = child.id() as libc::pid_t;
     let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) != 0 };
 
@@ -616,6 +592,12 @@ fn main() -> anyhow::Result<()> {
             let lock_path = lock.write(&project_dir)?;
             println!("wrote {}", lock_path.display());
 
+            let global_setup = runbox_core::global_config::load()
+                .map(|g| g.defaults.setup.is_some())
+                .unwrap_or(false);
+            if config.setup.is_some() || global_setup {
+                println!("next: `runbox setup` to provision the box");
+            }
             if !config.box_.interactive {
                 println!("headless box built — use `runbox start` to run it as a service");
             }
@@ -657,17 +639,41 @@ fn main() -> anyhow::Result<()> {
 
         Commands::Setup => {
             let config = load_config()?;
-            let Some(setup) = &config.setup else {
-                println!("no [setup] section in box.toml");
-                return Ok(());
-            };
+            let project_dir = env::current_dir()?;
             let account_name = runbox_core::identity::account_name_for_box(&config.box_.name);
-            let box_home =
-                std::path::PathBuf::from(runbox_core::identity::HOMES_ROOT).join(&account_name);
-            let setup_dir = env::current_dir()?.join(".runbox").join("setup");
+            require_built(&config.box_.name, &account_name, &project_dir)?;
 
-            runbox_core::setup::run(setup, &setup_dir, &box_home, &account_name)?;
-            println!("setup complete for {account_name}");
+            // Global defaults first, then the project's own — see
+            // global_config::DefaultsSection.
+            let global = runbox_core::global_config::load()?;
+            let global_dir = runbox_core::global_config::config_path()?
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .ok_or_else(|| anyhow::anyhow!("global config path has no parent"))?;
+            let mut sources = Vec::new();
+            if let Some(setup) = &global.defaults.setup {
+                sources.push(runbox_core::setup::Source {
+                    label: "global",
+                    setup,
+                    root: global_dir,
+                    base: std::path::PathBuf::from("setup"),
+                });
+            }
+            if let Some(setup) = &config.setup {
+                sources.push(runbox_core::setup::Source {
+                    label: "project",
+                    setup,
+                    root: project_dir.clone(),
+                    base: std::path::PathBuf::from(".runbox/setup"),
+                });
+            }
+            if sources.is_empty() {
+                println!("nothing to do — no [setup] in box.toml and no [defaults.setup] in global config");
+                return Ok(());
+            }
+
+            runbox_core::setup::run(&config, &account_name, &project_dir, &sources)?;
+            println!("setup complete for {}", config.box_.name);
             Ok(())
         }
 
