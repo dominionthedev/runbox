@@ -13,7 +13,10 @@ concurrency:
 
 jobs:
   macos:
-    runs-on: macos-latest
+    # Intel, not macos-latest: GitHub's arm64 macOS pool repeatedly failed
+    # to assign a runner at all ("not acquired ... capacity constraints").
+    # Nothing tested here differs between architectures.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
