@@ -202,6 +202,67 @@ run "$HELPER" "$ACCT" --seatbelt-profile /private/var/db/runbox/profiles/../../.
 check "helper refuses a ../ profile path" out_has "refusing profile"
 
 # ---------------------------------------------------------------- ownership
+section "setup"
+# Global defaults (via XDG_CONFIG_HOME, so the runner's real config is
+# untouched) must run before the project's own [setup].
+XDG="$IT/xdg"
+mkdir -p "$XDG/runbox/setup" "$PROJ/.runbox/setup/conf/sub"
+cat >"$XDG/runbox/config.toml" <<'EOF2'
+schema_version = 1
+
+[defaults.setup]
+provision = [{ src = "gitconfig", dest = ".gitconfig" }]
+commands = ['echo global-cmd >> "$HOME/order.log"']
+EOF2
+printf '[user]\n\tname = rbx-it\n' >"$XDG/runbox/setup/gitconfig"
+echo "registry=https://example.invalid/" >"$PROJ/.runbox/setup/npmrc.template"
+echo nested >"$PROJ/.runbox/setup/conf/sub/b"
+printf 'echo script-ran > "$HOME/script.log"\npwd >> "$HOME/script.log"\n' >"$PROJ/.runbox/setup/setup.sh"
+ln -s "$CANARY" "$PROJ/.runbox/setup/leak"
+
+set_project_setup() { # set_project_setup <toml body for [setup]>
+    write_box_toml "$PROJ" rbx-it normal
+    printf '\n[setup]\n%s\n' "$1" >>"$PROJ/box.toml"
+}
+set_project_setup 'provision = [{ src = "npmrc.template", dest = ".npmrc" }, { src = "conf", dest = ".config/app" }]
+commands = ['"'"'echo project-cmd >> "$HOME/order.log"'"'"', '"'"'pwd > "$HOME/cwd.log"'"'"']'
+
+run env XDG_CONFIG_HOME="$XDG" "$RB" setup
+check "runbox setup succeeds" rc_is 0
+run "$RB" exec 'cat ~/.npmrc; cat ~/.config/app/sub/b; cat ~/.gitconfig; stat -f %Su ~/.npmrc'
+check "provisioned file lands in the box home" out_has "registry=https://example.invalid/"
+check "provisioned directory lands in the box home" out_has nested
+check "global provision lands in the box home" out_has "name = rbx-it"
+check "provisioned files are owned by the box account" out_has "$ACCT"
+run "$RB" exec 'cat ~/order.log'
+global_first() { awk '/^global-cmd$/{g=NR} /^project-cmd$/{p=NR} END{exit !(g && p && g<p)}' <<<"$OUT"; }
+check "global setup runs before the project's" global_first
+run "$RB" exec 'cat ~/cwd.log'
+check "setup commands run from the project root" out_has "$PROJ"
+
+run env XDG_CONFIG_HOME="$XDG" "$RB" setup
+check "runbox setup can be re-run (dest replaced, not nested)" rc_is 0
+run "$RB" exec 'test ! -e ~/.config/app/conf && cat ~/.config/app/sub/b'
+check "re-provisioned directory replaced in place" out_has nested
+
+set_project_setup 'script = "setup.sh"'
+run "$RB" setup
+check "setup script runs" rc_is 0
+run "$RB" exec 'cat ~/script.log'
+check "setup script ran in the box from the project root" out_has script-ran
+check "setup script cwd is the project root" out_has "$PROJ"
+
+set_project_setup 'provision = [{ src = "leak", dest = "leak" }]'
+run "$RB" setup
+check "setup refuses a symlinked source" out_has "symlink"
+set_project_setup 'provision = [{ src = "../../../.rbx-canary", dest = "leak" }]'
+run "$RB" setup
+check "setup refuses a .. source" out_has "without \`..\`"
+run "$RB" exec 'cat ~/leak'
+check "no host file leaked into the box home" out_lacks SECRET-CANARY
+
+write_box_toml "$PROJ" rbx-it normal
+
 section "same-name box from another project"
 write_box_toml "$PROJ2" rbx-it normal
 cd "$PROJ2" || exit 1
@@ -260,6 +321,14 @@ run "$RB" exec "cat $CANARY"
 check "strict box cannot read the host home canary" out_lacks SECRET-CANARY
 run "$RB" exec 'cp /bin/echo $TMPDIR/e && $TMPDIR/e hi'
 check "strict box cannot exec a binary copied into TMPDIR" rc_not 0
+mkdir -p "$STRICT/.runbox/setup"
+echo strict-provisioned >"$STRICT/.runbox/setup/f"
+printf '\n[setup]\nprovision = [{ src = "f", dest = "sub/f" }]\ncommands = ["echo strict-cmd > \\"$HOME/strict.log\\""]\n' >>"$STRICT/box.toml"
+run "$RB" setup
+check "setup works under strict mode" rc_is 0
+run "$RB" exec 'cat ~/sub/f ~/strict.log'
+check "strict-mode provision landed" out_has strict-provisioned
+check "strict-mode setup command ran" out_has strict-cmd
 run "$RB" destroy
 check "strict box destroys cleanly" rc_is 0
 

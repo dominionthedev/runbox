@@ -7,6 +7,7 @@ pub mod config;
 pub mod diff;
 pub mod env;
 pub mod global_config;
+pub mod helper;
 pub mod identity;
 pub mod launchd;
 pub mod lock;
