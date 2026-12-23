@@ -58,3 +58,9 @@
   already clean.
 - Ctrl-Z in an interactive box hung the terminal. Stops are now relayed to
   the invoking shell; `fg` and `bg` work.
+
+### Added
+- End-to-end macOS integration test (`tests/integration/macos.sh`, run by
+  the "Integration (macOS)" workflow on every push): 50 checks covering
+  build, exec/hooks, Seatbelt and PF isolation, helper hardening,
+  same-name ownership refusal, destroy cleanup and strict mode.
