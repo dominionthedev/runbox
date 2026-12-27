@@ -13,6 +13,7 @@ use std::path::PathBuf;
 pub const CURRENT_BOX_SPEC_VERSION: u32 = 1;
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoxToml {
     pub schema_version: u32,
     #[serde(rename = "box")]
@@ -31,11 +32,14 @@ pub struct BoxToml {
     pub hooks: HooksSection,
     #[serde(default)]
     pub setup: Option<SetupSection>,
-    #[serde(default)]
-    pub audit: AuditSection,
+    /// Not implemented in v0.1 — accepted only so `parse` can reject it
+    /// with a clear message instead of a generic unknown-field error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoxSection {
     pub name: String,
     #[serde(default)]
@@ -59,6 +63,7 @@ fn default_shell() -> String {
 /// regardless of this setting. See seatbelt.rs module docs for why the
 /// file axis specifically is the one made adjustable.
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionSection {
     #[serde(default = "default_execution_mode")]
     pub mode: String,
@@ -99,6 +104,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkSection {
     #[serde(default = "default_deny")]
     pub mode: String,
@@ -108,8 +114,9 @@ pub struct NetworkSection {
     pub denylist: Vec<String>,
     #[serde(default = "default_dns")]
     pub dns: String,
-    #[serde(default = "default_timeout")]
-    pub timeout: String,
+    /// Not implemented in v0.1 — see BoxToml::audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<toml::Value>,
 }
 
 impl Default for NetworkSection {
@@ -119,16 +126,13 @@ impl Default for NetworkSection {
             allowlist: Vec::new(),
             denylist: Vec::new(),
             dns: default_dns(),
-            timeout: default_timeout(),
+            timeout: None,
         }
     }
 }
 
 fn default_dns() -> String {
     "localhost-only".to_string()
-}
-fn default_timeout() -> String {
-    "30s".to_string()
 }
 
 impl NetworkSection {
@@ -221,6 +225,7 @@ pub fn validate_box_name(name: &str) -> Result<(), String> {
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvSection {
     /// BTreeMap, not HashMap: box.lock's config_hash is computed over the
     /// re-serialized config, and HashMap's iteration order is randomized
@@ -303,6 +308,7 @@ impl EnvSection {
 /// box account still needs real OS permission to open something it
 /// doesn't own. The ACL side isn't wired yet — see acl.rs.
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PermissionsSection {
     #[serde(default)]
     pub read: Vec<String>,
@@ -366,6 +372,7 @@ pub fn resolve_argv(tokens: &[String], shell: &str) -> Vec<String> {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunSection {
     pub cmd: CommandSpec,
     /// cwd for `runbox exec` (no args) and `runbox shell`'s starting
@@ -381,12 +388,14 @@ pub struct RunSection {
 /// exported vars do not carry over to the command that follows it. Real
 /// limitation, stated here rather than left to be discovered.
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HooksSection {
     pub on_enter: Option<String>,
     pub on_exit: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetupSection {
     #[serde(default)]
     pub provision: Vec<ProvisionEntry>,
@@ -397,29 +406,38 @@ pub struct SetupSection {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProvisionEntry {
     pub src: PathBuf,
     pub dest: PathBuf,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub struct AuditSection {
-    #[serde(default = "default_true")]
-    pub record: bool,
-    #[serde(default = "default_retention")]
-    pub retention: String,
-}
-
-impl Default for AuditSection {
-    fn default() -> Self {
-        Self {
-            record: true,
-            retention: default_retention(),
-        }
+/// Settings that parse but have no effect yet are refused rather than
+/// silently ignored — a box.toml that says `lifecycle = "ephemeral"` and
+/// quietly gets a persistent box is worse than an error.
+fn reject_unimplemented(parsed: &BoxToml) -> anyhow::Result<()> {
+    let not_yet = |what: &str| {
+        anyhow::anyhow!("box.toml: {what} is not implemented in this version of runbox — remove it")
+    };
+    if !matches!(parsed.box_.lifecycle, Lifecycle::Persistent) {
+        return Err(not_yet(&format!(
+            "[box] lifecycle = {:?} (only \"persistent\")",
+            format!("{:?}", parsed.box_.lifecycle).to_lowercase()
+        )));
     }
-}
-fn default_retention() -> String {
-    "30d".to_string()
+    if parsed.audit.is_some() {
+        return Err(not_yet("[audit]"));
+    }
+    if parsed.network.timeout.is_some() {
+        return Err(not_yet("[network] timeout"));
+    }
+    if parsed.network.dns != "localhost-only" {
+        return Err(not_yet(&format!(
+            "[network] dns = {:?} (only \"localhost-only\")",
+            parsed.network.dns
+        )));
+    }
+    Ok(())
 }
 
 /// A TOML basic string with proper escaping — for `runbox init`, which
@@ -439,6 +457,7 @@ pub fn parse(raw: &str) -> anyhow::Result<BoxToml> {
         );
     }
     validate_box_name(&parsed.box_.name).map_err(|e| anyhow::anyhow!("box.toml {e}"))?;
+    reject_unimplemented(&parsed)?;
     if !parsed.box_.shell.starts_with('/') {
         anyhow::bail!(
             "box.toml [box] shell {:?} must be an absolute path",
@@ -491,6 +510,39 @@ mod tests {
 
     fn with(extra: &str) -> String {
         format!("schema_version = 1\n[box]\nname = \"demo\"\n{extra}")
+    }
+
+    #[test]
+    fn shipped_examples_parse() {
+        parse(include_str!("../../../box.toml.example")).unwrap();
+        parse(include_str!("../../../box.toml")).unwrap();
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        // A typo in a security setting must not be silently ignored.
+        let e = parse(&with("[network]\nallowlst = [\"x.com:443\"]\n")).unwrap_err();
+        assert!(e.to_string().contains("allowlst"), "{e}");
+        assert!(parse("schema_version = 1\nbogus = 1\n[box]\nname = \"demo\"\n").is_err());
+        assert!(parse(&with(
+            "[setup]\nprovision = [{ src = \"a\", dst = \"b\" }]\n"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn unimplemented_settings_are_refused() {
+        for extra in [
+            "lifecycle = \"ephemeral\"\n",
+            "lifecycle = \"stateless\"\n",
+            "[audit]\nrecord = true\n",
+            "[network]\ntimeout = \"30s\"\n",
+            "[network]\ndns = \"system\"\n",
+        ] {
+            let e = parse(&with(extra)).unwrap_err();
+            assert!(e.to_string().contains("not implemented"), "{extra:?}: {e}");
+        }
+        assert!(parse(&with("lifecycle = \"persistent\"\n")).is_ok());
     }
 
     #[test]

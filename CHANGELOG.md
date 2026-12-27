@@ -37,6 +37,17 @@
   `exec`/`shell`/`start` and `destroy` refuse a same-named box built for a
   different project. `destroy` from another project used to delete it.
 
+### Changed
+- Unknown keys in `box.toml` and `~/.config/runbox/config.toml` are now
+  errors; a typo in a security setting used to be silently ignored.
+- Settings that weren't implemented are refused by name instead of
+  silently ignored: `lifecycle = "stateless"`/`"ephemeral"`, `[audit]`,
+  `[network] timeout`, non-`localhost-only` `dns`, and `[doctor]
+  scheduled`/`interval`.
+- `runbox snapshot` and `runbox restore` are removed from the CLI until
+  they exist (they panicked).
+- Headless boxes (`start`/`stop`/`status`/`logs`) are marked experimental.
+
 ### Fixed
 - Hooks run via `$SHELL -c`; they were exec'd as a single raw argv element.
 - Exec-form commands (`runbox exec npm install`, `[run].cmd = [...]`) are
@@ -60,6 +71,12 @@
   the invoking shell; `fg` and `bg` work.
 
 ### Added
+- `runbox verify`: reports drift between `box.lock` and the current
+  `box.toml` / `.runbox/setup/` (exit 1 on drift). Reformatting and
+  comments don't count.
+- `runbox ps`: lists processes running as the box's account.
+- `destroy` runs the orphan-account check afterwards (`[doctor]
+  after_destroy`, on by default).
 - `runbox setup`: provisions files into the box's home and runs
   `[setup]` commands or a script, global `[defaults.setup]` first. Runs
   entirely as the box account — provisioning streams a host-side `tar`

@@ -125,6 +125,43 @@ fn hash_setup_assets(setup_dir: &Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// (config_hash, setup_assets_hash) for the config and setup assets as
+/// they are right now.
+pub fn current_hashes(
+    config: &crate::config::BoxToml,
+    project_dir: &Path,
+) -> anyhow::Result<(String, String)> {
+    let setup_dir = project_dir.join(".runbox").join("setup");
+    Ok((
+        hash_str(&toml::to_string(config)?),
+        hash_setup_assets(&setup_dir)?,
+    ))
+}
+
+/// What has changed since `lock` was written — empty means no drift.
+/// Detection only: nothing here is enforced; `runbox verify` reports it.
+pub fn drift(
+    lock: &BoxLock,
+    config: &crate::config::BoxToml,
+    project_dir: &Path,
+) -> anyhow::Result<Vec<String>> {
+    let (config_hash, setup_assets_hash) = current_hashes(config, project_dir)?;
+    let mut out = Vec::new();
+    if lock.box_name != config.box_.name {
+        out.push(format!(
+            "box name changed: built as {:?}, box.toml now says {:?}",
+            lock.box_name, config.box_.name
+        ));
+    }
+    if lock.config_hash != config_hash {
+        out.push("box.toml changed since the last build".to_string());
+    }
+    if lock.setup_assets_hash != setup_assets_hash {
+        out.push(".runbox/setup/ contents changed since the last build".to_string());
+    }
+    Ok(out)
+}
+
 /// Generates a fresh lock, preserving `created_at` from an existing one
 /// at the same path if present — first-build time stays fixed across
 /// re-locks, only `locked_at` moves.
@@ -133,9 +170,7 @@ pub fn generate(
     account_name: &str,
     project_dir: &Path,
 ) -> anyhow::Result<BoxLock> {
-    let setup_dir = project_dir.join(".runbox").join("setup");
-    let config_hash = hash_str(&toml::to_string(config)?);
-    let setup_assets_hash = hash_setup_assets(&setup_dir)?;
+    let (config_hash, setup_assets_hash) = current_hashes(config, project_dir)?;
 
     let created_at = BoxLock::load(project_dir)?
         .map(|existing| existing.created_at)
@@ -199,6 +234,29 @@ read = ["/opt/x"]
         lock.write(&dir).unwrap();
         let loaded = BoxLock::load(&dir).unwrap().unwrap();
         assert_eq!(loaded.granted, lock.granted);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drift_detects_config_and_setup_changes() {
+        let dir = std::env::temp_dir().join(format!("runbox-drift-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".runbox/setup")).unwrap();
+        let config = crate::config::parse(TOML).unwrap();
+        let lock = generate(&config, "_runbox_0123abcd", &dir).unwrap();
+        assert!(drift(&lock, &config, &dir).unwrap().is_empty());
+
+        // Reformatting/comments are not drift — only the parsed config.
+        let reformatted = format!("# comment\n{TOML}\n");
+        let same = crate::config::parse(&reformatted).unwrap();
+        assert!(drift(&lock, &same, &dir).unwrap().is_empty());
+
+        let changed = crate::config::parse(&TOML.replace("/opt/x", "/opt/y")).unwrap();
+        assert_eq!(drift(&lock, &changed, &dir).unwrap().len(), 1);
+
+        std::fs::write(dir.join(".runbox/setup/new"), "x").unwrap();
+        let d = drift(&lock, &config, &dir).unwrap();
+        assert!(d.iter().any(|m| m.contains(".runbox/setup")), "{d:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

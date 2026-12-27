@@ -35,13 +35,13 @@ make install-helper
 | `runbox shell`                                      | Enter an interactive shell (`[box].shell`) in the box. Interactive boxes only.                                                                            |
 | `runbox setup`                                      | Provision files into the box's home and run `[setup]` commands/script as the box account — global defaults first, then the project's. See "Setup" below. |
 | `runbox destroy`                                    | Tear down what `build` made: stop the headless service, kill the box's processes, revoke ACLs, hand box-created files back to you, unload the PF anchor, delete the account. |
-| `runbox start`                                      | Headless boxes only — register and load a launchd service running `[run].cmd`.                                                                            |
-| `runbox stop`                                       | Stop a running headless box's launchd service.                                                                                                            |
-| `runbox status`                                     | Show whether a headless box's service is currently running.                                                                                               |
-| `runbox logs [--follow] [--lines N]`                | Show a headless box's stdout log.                                                                                                                         |
+| `runbox start`                                      | Headless boxes only (**experimental**) — register and load a launchd service running `[run].cmd`. |
+| `runbox stop`                                       | Stop a running headless box's launchd service (experimental). |
+| `runbox status`                                     | Show whether a headless box's service is currently running (experimental). |
+| `runbox logs [--follow] [--lines N]`                | Show a headless box's stdout log (experimental). |
 | `runbox doctor`                                     | Detect orphaned box accounts from interrupted builds.                                                                                                     |
-| `runbox snapshot` / `restore`                       | Not yet implemented.                                                                                                                                      |
-| `runbox ps`                                         | Not yet implemented.                                                                                                                                      |
+| `runbox ps`                                         | List processes running as the box's account. |
+| `runbox verify`                                     | Report drift: whether `box.toml` or `.runbox/setup/` changed since `box.lock` was written. Exits 1 on drift. Detection only — nothing is enforced. |
 
 ### Command quoting — this matters
 
@@ -87,7 +87,7 @@ schema_version = 1   # versions the format, not the tool — see box.lock's runb
 
 [box]
 name = "myproject"
-lifecycle = "persistent"   # persistent | stateless | ephemeral
+lifecycle = "persistent"   # optional; the only lifecycle in this version
 interactive = true          # false = headless — see below
 shell = "/bin/zsh"          # what `runbox shell` execs
 
@@ -98,8 +98,7 @@ mode = "normal"              # normal | strict — see "Execution tightness" bel
 mode = "deny"                # deny | allow — each accepts only its own list
 allowlist = ["registry.npmjs.org:443"]
 denylist = []                 # valid only when mode = "allow"
-dns = "localhost-only"
-timeout = "30s"
+dns = "localhost-only"       # optional; the only DNS mode in this version
 
 [env]
 set = { NODE_ENV = "development" }
@@ -123,11 +122,12 @@ on_exit = "echo leaving box"
 [setup]
 provision = [{ src = "npmrc.template", dest = ".npmrc" }]   # src: .runbox/setup/, dest: box home
 commands = ["npm ci"]         # mutually exclusive with `script`
-
-[audit]
-record = true
-retention = "30d"
 ```
+
+Unknown keys are an error, not ignored — a typo like `allowlst` in a
+security setting fails loudly. Settings this version doesn't implement
+yet (`lifecycle = "stateless"`/`"ephemeral"`, `[audit]`, `[network]
+timeout`) are refused by name rather than silently doing nothing.
 
 ### `~/.config/runbox/config.toml`
 
@@ -137,9 +137,7 @@ provision = []                 # own [setup]. NOT part of box.lock —
 commands = []                  # personal preference, not a project requirement
 
 [doctor]
-after_destroy = true
-scheduled = false              # opt-in periodic sweep via launchd, not a daemon
-interval = "24h"
+after_destroy = true           # orphan-account check after every `runbox destroy`
 
 [hooks]                        # wraps every box's own [hooks] — see below
 on_enter = ""
@@ -171,7 +169,11 @@ through `runbox-helper`, under the same Seatbelt profile, PF rules and
 
 Setup state lives in the box's home and persists until `runbox destroy`.
 
-## Headless boxes
+## Headless boxes (experimental)
+
+> **Experimental in this version.** Headless boxes haven't been run on
+> real hardware or in CI yet (CI runners have no GUI session for
+> launchd). `runbox start` says so each time.
 
 `[box] interactive = false` requires `[run].cmd` — box.toml fails to
 parse otherwise. Without it there's nothing for `runbox start` to run and
@@ -191,10 +193,6 @@ runbox stop
 no foreground interaction, by definition. stdout/stderr go to
 `.runbox/logs/`, read via `runbox logs`. There's no way to attach a
 terminal to a headless box; that's what makes it headless.
-
-**Unverified on real hardware** — the plist shape and `launchctl`
-invocation follow documented conventions, not yet run, unlike the rest of
-this project's security-relevant paths.
 
 ## Execution tightness
 
@@ -232,9 +230,8 @@ A fresh box has no `cargo`, no `node`, nothing, until one of:
 **Recommended: install the toolchain inside the box, via `[setup]`.**
 Runs as the box account, lands in the box's own home — fully
 self-contained, no bridge into host territory. Slower first build, disk
-duplicated per box, nothing shared across boxes — but it's also exactly
-the kind of state `.box` archives are meant to capture, so the cost is
-paid once per box, not once per run.
+duplicated per box, nothing shared across boxes — paid once per box
+(it persists in the box's home until `runbox destroy`), not once per run.
 
 **Escape hatch: bridge to the host's existing install.** Pair a
 `[permissions].read` grant with `[env].path_extra` on the same directory:

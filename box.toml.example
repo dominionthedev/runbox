@@ -5,8 +5,8 @@ schema_version = 1
 
 [box]
 name = "myproject"
-lifecycle = "persistent" # persistent | stateless | ephemeral
-interactive = true       # false = headless, runs under launchd
+lifecycle = "persistent" # the only lifecycle in this version
+interactive = true       # false = headless, runs under launchd (experimental)
 shell = "/bin/zsh"       # what `runbox shell` execs — the account's own
 # UserShell is deliberately /usr/bin/false
 
@@ -23,8 +23,7 @@ mode = "normal" # normal | strict — file-category tightness only.
 [network]
 mode = "deny"
 allowlist = ["registry.npmjs.org:443", "github.com:443"]
-dns = "localhost-only"
-timeout = "30s"
+dns = "localhost-only"   # the only DNS mode in this version
 
 [env]
 set = { NODE_ENV = "development" }
@@ -33,7 +32,7 @@ pass_through = [
 # path_extra bridges to a HOST-installed toolchain (rustup, nvm) — pair
 # with a matching [permissions].read grant on the same directory, or the
 # binary is on PATH but still unreadable. Appends to the baseline PATH,
-# never replaces it — [env].set rejects PATH outright.
+# never replaces it — [env].set rejects PATH outright. (Prepended.)
 # path_extra = ["/Users/dominion/.cargo/bin"]
 
 [permissions]
@@ -65,7 +64,3 @@ provision = [
 ]
 commands = ["npm ci"]
 # script = "setup.sh"   # mutually exclusive with `commands` — pick one
-
-[audit]
-record = true
-retention = "30d"
