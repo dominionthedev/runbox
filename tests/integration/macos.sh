@@ -143,6 +143,30 @@ check "symlinked dir target outside the project got no ACE" no_acl_on "$OUTSIDE"
 check "symlinked file target outside the project got no ACE" no_acl_on "$OUTSIDE/f"
 check "account records its project" bash -c "dscl . -read /Users/$ACCT Comment | grep -q '$PROJ'"
 
+section "verify / config strictness"
+run "$RB" verify
+check "verify: fresh build matches box.lock" out_has "matches"
+printf '\n# a comment is not drift\n' >>"$PROJ/box.toml"
+run "$RB" verify
+check "verify: comments/reformatting are not drift" rc_is 0
+printf '\n[env]\nset = { RBX_DRIFT = "1" }\n' >>"$PROJ/box.toml"
+run "$RB" verify
+check "verify: a config change is reported as drift (exit 1)" rc_is 1
+check "verify: drift message names box.toml" out_has "box.toml changed"
+write_box_toml "$PROJ" rbx-it normal
+run "$RB" verify
+check "verify: back in sync after restoring box.toml" rc_is 0
+
+mkdir -p "$IT/typo"
+printf 'schema_version = 1\n[box]\nname = "typo"\n[network]\nallowlst = ["x.com:443"]\n' >"$IT/typo/box.toml"
+run bash -c "cd '$IT/typo' && '$RB' spec validate"
+check "a typo'd key in box.toml is rejected, not ignored" out_has allowlst
+printf 'schema_version = 1\n[box]\nname = "typo"\nlifecycle = "ephemeral"\n' >"$IT/typo/box.toml"
+run bash -c "cd '$IT/typo' && '$RB' spec validate"
+check "an unimplemented setting is refused" out_has "not implemented"
+run "$RB" snapshot
+check "unimplemented commands are not offered (snapshot)" rc_is 2
+
 # ---------------------------------------------------------------- exec
 section "exec"
 run "$RB" exec 'id -un'
@@ -289,6 +313,8 @@ echo moved >"$IT/movein" && mv "$IT/movein" "$PROJ/movein"
 BG=$!
 sleep 2
 check "(setup) a box process is running" pgrep -U "$BOX_UID" sleep
+run "$RB" ps
+check "ps lists the box's running process" out_has "sleep 600"
 
 run "$RB" destroy
 check "destroy succeeds in a single run" rc_is 0

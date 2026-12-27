@@ -21,6 +21,7 @@ use std::path::PathBuf;
 pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = CURRENT_BOX_SPEC_VERSION;
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunboxConfig {
     /// Required only when the file exists at all — see `load`. No file
     /// means defaults apply and this is never checked.
@@ -39,42 +40,40 @@ pub struct RunboxConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultsSection {
     pub setup: Option<SetupSection>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DoctorSection {
     /// Cheap, cheap enough to be on by default: check for orphans right
     /// after every `runbox destroy`.
     #[serde(default = "default_true")]
     pub after_destroy: bool,
 
-    /// A scheduled sweep. Off by default — implemented as a launchd
-    /// StartInterval invocation of `runbox doctor`, not a persistent
-    /// daemon; consistent with there being no runboxd.
+    /// A scheduled sweep (launchd StartInterval running `runbox doctor`).
+    /// Not implemented in v0.1 — accepted only so `load` can refuse it by
+    /// name.
     #[serde(default)]
-    pub scheduled: bool,
-
-    #[serde(default = "default_interval")]
-    pub interval: String,
+    pub scheduled: Option<toml::Value>,
+    #[serde(default)]
+    pub interval: Option<toml::Value>,
 }
 
 impl Default for DoctorSection {
     fn default() -> Self {
         Self {
             after_destroy: true,
-            scheduled: false,
-            interval: default_interval(),
+            scheduled: None,
+            interval: None,
         }
     }
 }
 
 fn default_true() -> bool {
     true
-}
-fn default_interval() -> String {
-    "24h".to_string()
 }
 
 pub fn config_path() -> anyhow::Result<PathBuf> {
@@ -104,5 +103,26 @@ pub fn load() -> anyhow::Result<RunboxConfig> {
             CURRENT_CONFIG_SCHEMA_VERSION
         );
     }
+    if parsed.doctor.scheduled.is_some() || parsed.doctor.interval.is_some() {
+        anyhow::bail!(
+            "{}: [doctor] scheduled/interval are not implemented in this version of runbox — remove them",
+            path.display()
+        );
+    }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_example_parses_and_unknown_keys_fail() {
+        let c: RunboxConfig = toml::from_str(include_str!("../../../config.toml.example")).unwrap();
+        assert!(c.doctor.after_destroy);
+        assert!(toml::from_str::<RunboxConfig>(
+            "schema_version = 1\n[doctor]\nafter_destory = true\n"
+        )
+        .is_err());
+    }
 }

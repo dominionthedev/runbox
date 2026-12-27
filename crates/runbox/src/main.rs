@@ -49,7 +49,7 @@ enum Commands {
     Setup,
     /// Revoke ACL, delete the box account, unload the PF anchor.
     Destroy,
-    /// Start a headless box as a launchd-supervised background service.
+    /// Start a headless box as a launchd-supervised background service (experimental).
     Start,
     /// Stop a running headless box.
     Stop,
@@ -69,10 +69,6 @@ enum Commands {
     /// not a human attaching to one.
     #[command(hide = true)]
     RunHeadless,
-    /// Archive setup-produced state.
-    Snapshot,
-    /// Restore from a .box archive and verify against box.lock.
-    Restore,
     /// List processes running under this box's account.
     Ps,
     /// Check whether box.lock still matches the current box.toml and
@@ -414,6 +410,11 @@ fn main() -> anyhow::Result<()> {
             if headless && run_cmd.is_none() {
                 anyhow::bail!("--headless requires --run-cmd — a headless box needs [run].cmd or it can't be started");
             }
+            if headless {
+                eprintln!(
+                    "note: headless boxes are experimental in this version — not yet verified on real hardware"
+                );
+            }
 
             let box_name = name.unwrap_or_else(|| {
                 cwd.file_name()
@@ -599,7 +600,9 @@ fn main() -> anyhow::Result<()> {
                 println!("next: `runbox setup` to provision the box");
             }
             if !config.box_.interactive {
-                println!("headless box built — use `runbox start` to run it as a service");
+                println!(
+                    "headless box built — use `runbox start` to run it as a service (experimental)"
+                );
             }
             println!("build complete for {box_name}");
             Ok(())
@@ -812,6 +815,24 @@ fn main() -> anyhow::Result<()> {
                 println!("deprovisioned {account_name}");
             }
 
+            // [doctor] after_destroy (default on): a cheap orphan check,
+            // so an interrupted build elsewhere doesn't go unnoticed.
+            let after_destroy = runbox_core::global_config::load()
+                .map(|g| g.doctor.after_destroy)
+                .unwrap_or(true);
+            if after_destroy {
+                match runbox_core::identity::find_orphans() {
+                    Ok(orphans) if !orphans.is_empty() => {
+                        eprintln!(
+                            "warning: orphaned accounts from interrupted builds: {} — see `runbox doctor`",
+                            orphans.join(", ")
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("warning: orphan check failed: {e}"),
+                }
+            }
+
             Ok(())
         }
 
@@ -822,6 +843,9 @@ fn main() -> anyhow::Result<()> {
                     "`runbox start` is for headless boxes only ([box] interactive = false)"
                 );
             }
+            eprintln!(
+                "note: headless boxes are experimental in this version — not yet verified on real hardware"
+            );
             let box_name = &config.box_.name;
             let account_name = runbox_core::identity::account_name_for_box(box_name);
             require_built(box_name, &account_name, &env::current_dir()?)?;
@@ -908,15 +932,55 @@ fn main() -> anyhow::Result<()> {
             run_with_hooks(&config, &account_name, &command, dir)
         }
 
-        Commands::Snapshot => todo!("runbox_core::archive::snapshot"),
-        Commands::Restore => todo!("runbox_core::archive::restore + lock::verify_against"),
-        Commands::Ps => todo!("uid-scoped proc_listpids"),
+        Commands::Ps => {
+            let config = load_config()?;
+            let box_name = &config.box_.name;
+            let account_name = runbox_core::identity::account_name_for_box(box_name);
+            require_built(box_name, &account_name, &env::current_dir()?)?;
+            let (uid, _) = runbox_core::identity::ids_of(&account_name)?;
 
-        Commands::Verify => todo!(
-            "compare box.lock's config_hash/setup_assets_hash against a freshly computed hash of \
-             the current box.toml/.runbox/setup — blocked on lock::generate, which needs Serialize \
-             on the config structs and a canonicalization strategy decided first"
-        ),
+            // -U matches the real uid: everything runbox-helper started,
+            // at any fork depth, since the drop is irreversible.
+            let output = std::process::Command::new("ps")
+                .args(["-U", &uid.to_string(), "-o", "pid,ppid,etime,command"])
+                .output()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            // ps exits 1 with only a header when nothing matches.
+            if text.lines().count() <= 1 {
+                println!("no processes running in {box_name} ({account_name})");
+            } else {
+                print!("{text}");
+            }
+            Ok(())
+        }
+
+        Commands::Verify => {
+            let config = load_config()?;
+            let project_dir = env::current_dir()?;
+            let Some(lock) = runbox_core::lock::BoxLock::load(&project_dir)? else {
+                anyhow::bail!("no box.lock — run `runbox build` first");
+            };
+            let drift = runbox_core::lock::drift(&lock, &config, &project_dir)?;
+            if lock.runbox_version != env!("CARGO_PKG_VERSION") {
+                println!(
+                    "note: box.lock was written by runbox {}, this is {}",
+                    lock.runbox_version,
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+            if drift.is_empty() {
+                println!("box.lock matches box.toml and .runbox/setup/");
+                return Ok(());
+            }
+            println!("drift:");
+            for d in &drift {
+                println!("  - {d}");
+            }
+            // build refuses an existing account, so a rebuild is
+            // destroy-then-build; setup state in the box home goes with it.
+            println!("rebuild with `runbox destroy && runbox build` (and `runbox setup`) to apply");
+            std::process::exit(1);
+        }
 
         Commands::Doctor => {
             let orphans = runbox_core::identity::find_orphans()?;
